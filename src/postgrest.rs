@@ -30,8 +30,30 @@ pub struct QueryBuilder {
     single: bool,
     maybe_single: bool,
     counted: bool,
+    count_kind: &'static str,
     csv: bool,
+    accept: Option<String>,
     cancel: Option<CancelToken>,
+}
+
+/// `{"a*","b*"}`: a PostgREST list of patterns, quoted.
+fn pattern_list(patterns: &[&str]) -> String {
+    let mut out = String::from("{");
+    for (index, pattern) in patterns.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for character in pattern.chars() {
+            if character == '"' || character == '\\' {
+                out.push('\\');
+            }
+            out.push(character);
+        }
+        out.push('"');
+    }
+    out.push('}');
+    out
 }
 
 impl QueryBuilder {
@@ -47,7 +69,9 @@ impl QueryBuilder {
             single: false,
             maybe_single: false,
             counted: false,
+            count_kind: "exact",
             csv: false,
+            accept: None,
             cancel: None,
         }
     }
@@ -219,23 +243,118 @@ impl QueryBuilder {
         self.filter(column, "wfts", query)
     }
 
+    /// `column` matches any of the patterns (`like(any)`).
+    pub fn like_any_of(self, column: &str, patterns: &[&str]) -> QueryBuilder {
+        let list = pattern_list(patterns);
+        self.filter(column, "like(any)", list.as_str())
+    }
+
+    /// `column` matches all of the patterns (`like(all)`).
+    pub fn like_all_of(self, column: &str, patterns: &[&str]) -> QueryBuilder {
+        let list = pattern_list(patterns);
+        self.filter(column, "like(all)", list.as_str())
+    }
+
+    pub fn ilike_any_of(self, column: &str, patterns: &[&str]) -> QueryBuilder {
+        let list = pattern_list(patterns);
+        self.filter(column, "ilike(any)", list.as_str())
+    }
+
+    /// `IS DISTINCT FROM`: like `neq`, but `null` counts as a value.
+    pub fn is_distinct(self, column: &str, value: &str) -> QueryBuilder {
+        self.filter(column, "isdistinct", value)
+    }
+
+    /// A range column is strictly left of `range`, as `"[1,10)"`.
+    pub fn range_lt(self, column: &str, range: &str) -> QueryBuilder {
+        self.filter(column, "sl", range)
+    }
+
+    /// A range column is strictly right of `range`.
+    pub fn range_gt(self, column: &str, range: &str) -> QueryBuilder {
+        self.filter(column, "sr", range)
+    }
+
+    /// A range column doesn't extend left of `range`.
+    pub fn range_gte(self, column: &str, range: &str) -> QueryBuilder {
+        self.filter(column, "nxl", range)
+    }
+
+    /// A range column doesn't extend right of `range`.
+    pub fn range_lte(self, column: &str, range: &str) -> QueryBuilder {
+        self.filter(column, "nxr", range)
+    }
+
+    pub fn range_adjacent(self, column: &str, range: &str) -> QueryBuilder {
+        self.filter(column, "adj", range)
+    }
+
+    /// Full-text search with a chosen parser: `kind` is `"fts"` (to_tsquery),
+    /// `"plfts"` (plain), `"phfts"` (phrase) or `"wfts"` (websearch), and
+    /// `config` a text search configuration such as `"english"`.
+    pub fn text_search_with(
+        self,
+        column: &str,
+        query: &str,
+        kind: &str,
+        config: Option<&str>,
+    ) -> QueryBuilder {
+        let operator = match config {
+            Some(config) => format!("{}({})", kind, config),
+            None => kind.to_string(),
+        };
+        self.filter(column, operator.as_str(), query)
+    }
+
     // ------------------------------------------------------------ modifiers
 
-    /// Sorts by a column. Calling it again adds a tiebreaker.
-    pub fn order(mut self, column: &str, ascending: bool) -> QueryBuilder {
+    /// Sorts by a column with nulls first or last.
+    pub fn order_nulls(self, column: &str, ascending: bool, nulls_first: bool) -> QueryBuilder {
+        let term = format!(
+            "{}.{}.{}",
+            column,
+            if ascending { "asc" } else { "desc" },
+            if nulls_first {
+                "nullsfirst"
+            } else {
+                "nullslast"
+            }
+        );
+        self.order_term("order", term)
+    }
+
+    /// Sorts the rows of an embedded table, as with
+    /// `select("title, comments(body)")` and
+    /// `order_foreign("comments", "created_at", false)`.
+    pub fn order_foreign(self, table: &str, column: &str, ascending: bool) -> QueryBuilder {
+        let key = format!("{}.order", table);
         let term = format!("{}.{}", column, if ascending { "asc" } else { "desc" });
-        let mut merged = false;
+        self.order_term(key.as_str(), term)
+    }
+
+    /// Limits the rows of an embedded table.
+    pub fn limit_foreign(mut self, table: &str, count: u64) -> QueryBuilder {
+        let key = format!("{}.limit", table);
+        self.set_query(key.as_str(), count.to_string());
+        self
+    }
+
+    fn order_term(mut self, key: &str, term: String) -> QueryBuilder {
         for pair in self.query.iter_mut() {
-            if pair.0.as_str() == "order" {
+            if pair.0.as_str() == key {
                 pair.1.push(',');
                 pair.1.push_str(term.as_str());
-                merged = true;
+                return self;
             }
         }
-        if !merged {
-            self.query.push(("order".to_string(), term));
-        }
+        self.query.push((key.to_string(), term));
         self
+    }
+
+    /// Sorts by a column. Calling it again adds a tiebreaker.
+    pub fn order(self, column: &str, ascending: bool) -> QueryBuilder {
+        let term = format!("{}.{}", column, if ascending { "asc" } else { "desc" });
+        self.order_term("order", term)
     }
 
     pub fn limit(mut self, count: u64) -> QueryBuilder {
@@ -302,6 +421,49 @@ impl QueryBuilder {
     /// [`QueryBuilder::execute_with_count`].
     pub fn count_exact(mut self) -> QueryBuilder {
         self.counted = true;
+        self.count_kind = "exact";
+        self
+    }
+
+    /// A fast count from Postgres' statistics, which may be off.
+    pub fn count_planned(mut self) -> QueryBuilder {
+        self.counted = true;
+        self.count_kind = "planned";
+        self
+    }
+
+    /// Exact for small results, planned past PostgREST's `db-max-rows`.
+    pub fn count_estimated(mut self) -> QueryBuilder {
+        self.counted = true;
+        self.count_kind = "estimated";
+        self
+    }
+
+    /// In a bulk insert or upsert, fill missing keys with column defaults
+    /// instead of `null`.
+    pub fn default_to_null(mut self, on: bool) -> QueryBuilder {
+        self.prefer.retain(|each| !each.starts_with("missing="));
+        if !on {
+            self.prefer.push("missing=default".to_string());
+        }
+        self
+    }
+
+    /// Runs the write and then rolls it back, to try it out. The server must
+    /// allow it (`db-tx-end = commit-allow-override`).
+    pub fn rollback(mut self) -> QueryBuilder {
+        self.prefer.push("tx=rollback".to_string());
+        self
+    }
+
+    /// Asks for the query plan instead of the rows. The server must enable
+    /// `db-plan-enabled`.
+    pub fn explain(mut self, analyze: bool) -> QueryBuilder {
+        let mut accept = "application/vnd.pgrst.plan+json".to_string();
+        if analyze {
+            accept.push_str("; options=analyze");
+        }
+        self.accept = Some(accept);
         self
     }
 
@@ -330,12 +492,14 @@ impl QueryBuilder {
 
         let mut prefer = self.prefer.clone();
         if self.counted {
-            prefer.push("count=exact".to_string());
+            prefer.push(format!("count={}", self.count_kind));
         }
         if !prefer.is_empty() {
             request.set_header("Prefer", prefer.join(",").as_str());
         }
-        if self.single {
+        if let Some(accept) = &self.accept {
+            request.set_header("Accept", accept.as_str());
+        } else if self.single {
             request.set_header("Accept", "application/vnd.pgrst.object+json");
         } else if self.csv {
             request.set_header("Accept", "text/csv");

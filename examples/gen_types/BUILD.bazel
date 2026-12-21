@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "gen_types",
+    deps = [
+        "//:supabase",
+        "@rattle//library/std",
+    ],
+)

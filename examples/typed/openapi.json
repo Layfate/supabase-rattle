@@ -1,0 +1,27 @@
+{
+  "swagger": "2.0",
+  "definitions": {
+    "notes": {
+      "required": ["id", "body", "score"],
+      "properties": {
+        "id": {"description": "Note:\nThis is a Primary Key.<pk/>", "format": "bigint", "type": "integer"},
+        "body": {"format": "text", "type": "string"},
+        "score": {"default": 0, "format": "integer", "type": "integer"},
+        "meta": {"format": "jsonb"}
+      },
+      "type": "object"
+    },
+    "todos": {
+      "required": ["id", "title", "done", "tags", "created_at"],
+      "properties": {
+        "id": {"description": "Note:\nThis is a Primary Key.<pk/>", "format": "bigint", "type": "integer"},
+        "title": {"format": "text", "type": "string"},
+        "done": {"default": false, "format": "boolean", "type": "boolean"},
+        "owner": {"format": "uuid", "type": "string"},
+        "tags": {"default": [], "format": "text[]", "type": "array", "items": {"type": "string"}},
+        "created_at": {"default": "now()", "format": "timestamp with time zone", "type": "string"}
+      },
+      "type": "object"
+    }
+  }
+}
