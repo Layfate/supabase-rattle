@@ -1,4 +1,4 @@
-//! A Supabase client for Rattle, in the spirit of `nedpals/supabase-go`.
+//! A Supabase client for Rattle.
 //!
 //! ```ignore
 //! use supabase::{Client, Json};
