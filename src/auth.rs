@@ -9,7 +9,9 @@
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::http::Method;
-use crate::json::Json;
+use crate::json::{FromJson, Json};
+use crate::pkce;
+use crate::url::{encode_component, query_string};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct User {
@@ -19,8 +21,8 @@ pub struct User {
     pub raw: Json,
 }
 
-impl User {
-    pub fn from_json(json: &Json) -> Result<User> {
+impl FromJson for User {
+    fn from_json(json: &Json) -> Result<User> {
         match json.str_field("id") {
             Some(id) => Ok(User {
                 id,
@@ -42,8 +44,8 @@ pub struct Session {
     pub user: User,
 }
 
-impl Session {
-    pub fn from_json(json: &Json) -> Result<Session> {
+impl FromJson for Session {
+    fn from_json(json: &Json) -> Result<Session> {
         let access_token = match json.str_field("access_token") {
             Some(token) => token,
             None => {
@@ -77,6 +79,31 @@ impl Session {
 pub struct SignUp {
     pub user: User,
     pub session: Option<Session>,
+}
+
+/// Which kind of one-time code [`Auth::verify_otp`] checks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OtpType {
+    /// A code from `send_magic_link` or an email sign-in.
+    Email,
+    Signup,
+    Magiclink,
+    Recovery,
+    Invite,
+    EmailChange,
+}
+
+impl OtpType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OtpType::Email => "email",
+            OtpType::Signup => "signup",
+            OtpType::Magiclink => "magiclink",
+            OtpType::Recovery => "recovery",
+            OtpType::Invite => "invite",
+            OtpType::EmailChange => "email_change",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,11 +208,152 @@ impl Auth {
         self.post("/auth/v1/otp", &body)?;
         Ok(())
     }
+
+    /// Checks a one-time code that was emailed to the user, and signs them in.
+    pub fn verify_otp(&self, email: &str, token: &str, kind: OtpType) -> Result<Session> {
+        let body = Json::object()
+            .set("email", email)
+            .set("token", token)
+            .set("type", kind.as_str());
+        let json = self.post("/auth/v1/verify", &body)?;
+        Session::from_json(&json)
+    }
+
+    fn authorize_url(&self, pairs: Vec<(String, String)>) -> String {
+        format!(
+            "{}/auth/v1/authorize?{}",
+            self.client.url(),
+            query_string(&pairs)
+        )
+    }
+
+    /// The URL to send a user to, to sign in with an OAuth provider such as
+    /// `"github"` or `"google"`. Auth sends them back to `redirect_to` with the
+    /// session in the URL's fragment. It makes no request. For a server, prefer
+    /// [`Auth::sign_in_with_provider_pkce`].
+    pub fn sign_in_with_provider(
+        &self,
+        provider: &str,
+        redirect_to: Option<&str>,
+        scopes: Option<&str>,
+    ) -> String {
+        let mut pairs = vec![("provider".to_string(), provider.to_string())];
+        if let Some(redirect_to) = redirect_to {
+            pairs.push(("redirect_to".to_string(), redirect_to.to_string()));
+        }
+        if let Some(scopes) = scopes {
+            pairs.push(("scopes".to_string(), scopes.to_string()));
+        }
+        self.authorize_url(pairs)
+    }
+
+    /// Like [`Auth::sign_in_with_provider`], with PKCE: Auth sends the user
+    /// back with a `?code=` that only the holder of `code_verifier` can trade
+    /// in, with [`Auth::exchange_code_for_session`]. See [`crate::pkce`].
+    pub fn sign_in_with_provider_pkce(
+        &self,
+        provider: &str,
+        redirect_to: &str,
+        code_verifier: &str,
+    ) -> String {
+        let pairs = vec![
+            ("provider".to_string(), provider.to_string()),
+            ("redirect_to".to_string(), redirect_to.to_string()),
+            (
+                "code_challenge".to_string(),
+                pkce::code_challenge(code_verifier),
+            ),
+            ("code_challenge_method".to_string(), "s256".to_string()),
+        ];
+        self.authorize_url(pairs)
+    }
+
+    /// Trades the `code` from a PKCE redirect for a session.
+    pub fn exchange_code_for_session(&self, code: &str, code_verifier: &str) -> Result<Session> {
+        let body = Json::object()
+            .set("auth_code", code)
+            .set("code_verifier", code_verifier);
+        let json = self.post("/auth/v1/token?grant_type=pkce", &body)?;
+        Session::from_json(&json)
+    }
+
+    /// User management, for a client made with the service-role key. Never
+    /// ship that key to users.
+    pub fn admin(&self) -> AuthAdmin {
+        AuthAdmin {
+            client: self.client.clone(),
+        }
+    }
+}
+
+/// The admin half of Auth (`/auth/v1/admin`), which needs the service-role key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthAdmin {
+    client: Client,
+}
+
+impl AuthAdmin {
+    fn call(&self, method: Method, path: &str, body: Option<&Json>) -> Result<Json> {
+        let request = self.client.request(method, path);
+        let request = match body {
+            Some(body) => request.json(body),
+            None => request,
+        };
+        request.send()?.error_for_status()?.json()
+    }
+
+    fn user_path(id: &str) -> String {
+        format!("/auth/v1/admin/users/{}", encode_component(id))
+    }
+
+    /// Emails an invitation, and creates the user.
+    pub fn invite_user_by_email(&self, email: &str) -> Result<User> {
+        let body = Json::object().set("email", email);
+        let json = self.call(Method::Post, "/auth/v1/invite", Some(&body))?;
+        User::from_json(&json)
+    }
+
+    /// Creates a user with any attributes, as
+    /// `Json::object().set("email", ..).set("password", ..).set("email_confirm", true)`.
+    pub fn create_user(&self, attributes: Json) -> Result<User> {
+        let json = self.call(Method::Post, "/auth/v1/admin/users", Some(&attributes))?;
+        User::from_json(&json)
+    }
+
+    /// One page of users. Pages start at 1.
+    pub fn list_users(&self, page: u64, per_page: u64) -> Result<Vec<User>> {
+        let path = format!("/auth/v1/admin/users?page={}&per_page={}", page, per_page);
+        let json = self.call(Method::Get, path.as_str(), None)?;
+        match json.get("users") {
+            Some(users) => Vec::<User>::from_json(users),
+            None => Err(Error::Json("the answer has no \"users\"".to_string())),
+        }
+    }
+
+    pub fn get_user(&self, id: &str) -> Result<User> {
+        let json = self.call(Method::Get, AuthAdmin::user_path(id).as_str(), None)?;
+        User::from_json(&json)
+    }
+
+    pub fn update_user(&self, id: &str, attributes: Json) -> Result<User> {
+        let json = self.call(
+            Method::Put,
+            AuthAdmin::user_path(id).as_str(),
+            Some(&attributes),
+        )?;
+        User::from_json(&json)
+    }
+
+    pub fn delete_user(&self, id: &str) -> Result<()> {
+        self.call(Method::Delete, AuthAdmin::user_path(id).as_str(), None)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Client;
 
     #[test]
     fn reads_a_session() {
@@ -200,6 +368,25 @@ mod tests {
         assert_eq!(session.expires_in, 3600);
         assert_eq!(session.user.id, "u1");
         assert_eq!(session.user.email.as_deref(), Some("ana@example.com"));
+    }
+
+    #[test]
+    fn builds_oauth_urls() {
+        let client = Client::new("http://localhost:54321", "anon").unwrap();
+        assert_eq!(
+            client
+                .auth()
+                .sign_in_with_provider("github", Some("http://localhost:3000/cb"), None),
+            "http://localhost:54321/auth/v1/authorize?provider=github&redirect_to=http%3A%2F%2Flocalhost%3A3000%2Fcb"
+        );
+        let url = client.auth().sign_in_with_provider_pkce(
+            "google",
+            "http://app/cb",
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+        );
+        assert!(url.ends_with(
+            "&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=s256"
+        ));
     }
 
     #[test]

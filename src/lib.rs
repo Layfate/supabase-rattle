@@ -30,6 +30,7 @@ mod error;
 pub mod functions;
 pub mod http;
 pub mod json;
+pub mod pkce;
 pub mod postgrest;
 pub mod storage;
 pub mod url;
@@ -37,7 +38,7 @@ pub mod url;
 #[cfg(test)]
 mod mock_tests;
 
-pub use auth::{Auth, Session, SignUp, User};
+pub use auth::{Auth, AuthAdmin, OtpType, Session, SignUp, User};
 pub use client::{Client, ClientOptions};
 pub use error::{Error, Result};
 pub use functions::Functions;
