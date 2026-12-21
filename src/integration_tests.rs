@@ -571,22 +571,47 @@ fn realtime_broadcasts_and_streams_changes() {
         .broadcast(topic.as_str(), "ping", Json::object().set("n", 1))
         .unwrap();
     let body = unique("realtime");
-    client
-        .from("notes")
-        .insert(Json::object().set("body", body.as_str()))
-        .returning_minimal()
-        .execute()
-        .unwrap();
+    let insert = || {
+        client
+            .from("notes")
+            .insert(Json::object().set("body", body.as_str()))
+            .returning_minimal()
+            .execute()
+            .unwrap();
+    };
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Realtime says when the postgres_changes subscription is live, with a
+    // "system" message; a row inserted before that isn't sent.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut got_broadcast = false;
     let mut got_change = false;
     let mut got_presence = false;
+    let mut inserted_at: Option<Instant> = None;
+    let mut log = Vec::new();
     while Instant::now() < deadline && !(got_broadcast && got_change && got_presence) {
-        match realtime
+        let due = match inserted_at {
+            Some(at) => at.elapsed() > Duration::from_secs(5),
+            None => false,
+        };
+        if due {
+            insert();
+            inserted_at = Some(Instant::now());
+        }
+        let event = realtime
             .next_event(Some(Duration::from_millis(500)))
-            .unwrap()
-        {
+            .unwrap();
+        if let Some(event) = &event {
+            log.push(format!("{:?}", event));
+        }
+        match event {
+            Some(RealtimeEvent::System { payload, .. }) => {
+                let ready = payload.str_field("status").as_deref() == Some("ok")
+                    && payload.str_field("extension").as_deref() == Some("postgres_changes");
+                if ready && inserted_at.is_none() {
+                    insert();
+                    inserted_at = Some(Instant::now());
+                }
+            }
             Some(RealtimeEvent::Broadcast { event, payload, .. }) => {
                 assert_eq!(event, "ping");
                 assert_eq!(payload.get("n"), Some(&Json::from(1i64)));
@@ -607,10 +632,16 @@ fn realtime_broadcasts_and_streams_changes() {
             }
             _ => {}
         }
+        // No system message after 10 s: insert anyway.
+        if inserted_at.is_none() && deadline - Instant::now() < Duration::from_secs(20) {
+            insert();
+            inserted_at = Some(Instant::now());
+        }
     }
-    assert!(got_broadcast, "no broadcast");
-    assert!(got_change, "no postgres change");
-    assert!(got_presence, "no presence");
+    let log = log.join("\n");
+    assert!(got_broadcast, "no broadcast; events:\n{}", log);
+    assert!(got_change, "no postgres change; events:\n{}", log);
+    assert!(got_presence, "no presence; events:\n{}", log);
     client
         .from("notes")
         .delete()

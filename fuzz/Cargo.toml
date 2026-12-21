@@ -1,0 +1,61 @@
+# Coverage-guided fuzzing with cargo-fuzz (libFuzzer). Needs nightly Rust:
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run json -- -max_total_time=60
+# CI runs every target for a short while on each push (.github/workflows/fuzz.yml).
+[package]
+name = "supabase-rattle-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+supabase-rattle = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_response"
+path = "fuzz_targets/http_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunked"
+path = "fuzz_targets/chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "url"
+path = "fuzz_targets/url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "websocket_frame"
+path = "fuzz_targets/websocket_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "base64_jwt"
+path = "fuzz_targets/base64_jwt.rs"
+test = false
+doc = false
+bench = false

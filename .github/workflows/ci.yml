@@ -31,6 +31,31 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  coverage:
+    # Line coverage of the unit and mock-server tests.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Measure
+        run: |
+          cargo llvm-cov --lib --lcov --output-path lcov.info
+          {
+            echo "## Coverage"
+            echo
+            echo '```'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+
   integration:
     # The same tests against a real local Supabase stack.
     runs-on: ubuntu-latest

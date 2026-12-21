@@ -1,0 +1,33 @@
+name: Rattle
+
+# Builds and tests the crate with the real Rattle compiler, and checks the
+# proofs. Bootstrapping Rattle takes hours and more memory than GitHub's
+# hosted runners have, so this runs on a self-hosted x86-64 Linux runner
+# labelled `rattle` that has Bazel and a built Rattle checkout beside this
+# repository (../rattle). See docs/RATTLE.md.
+#
+# It runs when started by hand, or on every push once the repository
+# variable RATTLE_RUNNER is set to "true" (so pushes don't queue forever
+# while there is no such runner).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rattle:
+    if: github.event_name == 'workflow_dispatch' || vars.RATTLE_RUNNER == 'true'
+    runs-on: [self-hosted, linux, x64, rattle]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: bazel build //...
+      - name: Unit and mock-server tests
+        run: bazel test //:supabase_test --test_output=errors
+      - name: Examples
+        run: bazel build //examples/...
