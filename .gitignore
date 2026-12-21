@@ -1,3 +1,7 @@
 /target
 /bazel-*
 user.bazelrc
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/Cargo.lock
