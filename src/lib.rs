@@ -1,0 +1,39 @@
+//! A Supabase client for Rattle, in the spirit of `nedpals/supabase-go`.
+//!
+//! ```ignore
+//! use supabase::{Client, Json};
+//!
+//! let client = Client::new("http://localhost:54321", "your-anon-key")?;
+//! let todos = client.from("todos").select("id,title").eq("done", "false").execute()?;
+//! ```
+//!
+//! Everything is written against Rattle's `std` alone: HTTP/1.1, JSON and URL
+//! encoding live in this crate, so there are no dependencies to vendor.
+//!
+//! The crate is in the Rust dialect (`.rs` files), so Rattle proves it free of
+//! undefined behavior without contracts. The pure parts (`json`, `url`, and
+//! `http`'s encoder and parser) do no IO, so they are the natural place to add
+//! functional contracts later.
+//!
+//! Rattle's `std` has no TLS, so only `http://` URLs work, which is what a
+//! local stack from `supabase start` serves. `https://` gives
+//! [`Error::TlsNotSupported`].
+
+pub mod auth;
+mod client;
+mod error;
+pub mod http;
+pub mod json;
+pub mod postgrest;
+pub mod storage;
+pub mod url;
+
+#[cfg(test)]
+mod mock_tests;
+
+pub use auth::{Auth, Session, SignUp, User};
+pub use client::Client;
+pub use error::{Error, Result};
+pub use json::Json;
+pub use postgrest::QueryBuilder;
+pub use storage::{Bucket, BucketApi, FileObject, FileOptions, Storage};

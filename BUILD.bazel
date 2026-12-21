@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The crate is named `supabase`, so code uses it as `use supabase::Client;`.
+rattle_library(
+    name = "supabase",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+# Runs every #[test] in src/, including the ones that talk to a mock HTTP server.
+rattle_test(
+    name = "supabase_test",
+    size = "small",
+    crate = ":supabase",
+)
