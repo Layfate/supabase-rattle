@@ -261,6 +261,19 @@ impl HttpTransport {
         });
     }
 
+    /// A new connection to `url`'s server, or to the TLS bridge for an
+    /// `https://` URL. For protocols that take over the socket, such as
+    /// WebSocket.
+    pub(crate) fn open(
+        &self,
+        url: &Url,
+        original: &str,
+        timeout: Option<Duration>,
+    ) -> Result<TcpStream> {
+        let target = self.target(url, original)?;
+        HttpTransport::connect(target.as_str(), timeout)
+    }
+
     fn connect(target: &str, timeout: Option<Duration>) -> Result<TcpStream> {
         let stream = match timeout {
             Some(limit) => {
