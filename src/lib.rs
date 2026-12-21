@@ -37,6 +37,8 @@ pub mod url;
 
 #[cfg(test)]
 mod mock_tests;
+#[cfg(test)]
+mod stress_tests;
 
 pub use auth::{Auth, AuthAdmin, OtpType, Session, SignUp, User};
 pub use client::{Client, ClientOptions};

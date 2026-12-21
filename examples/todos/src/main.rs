@@ -14,7 +14,45 @@
 //!    ```
 
 use std::process::ExitCode;
-use supabase::{Client, Json};
+use supabase::{Client, FromJson, Json, ToJson};
+
+/// A row of `todos`. Rattle has no derive macros for JSON, so the two
+/// conversions are written out.
+#[derive(Debug)]
+struct Todo {
+    id: Option<i64>,
+    title: String,
+    done: bool,
+}
+
+impl Todo {
+    fn new(title: &str) -> Todo {
+        Todo {
+            id: None,
+            title: title.to_string(),
+            done: false,
+        }
+    }
+}
+
+impl FromJson for Todo {
+    fn from_json(json: &Json) -> supabase::Result<Todo> {
+        Ok(Todo {
+            id: json.field("id")?,
+            title: json.field("title")?,
+            done: json.field("done")?,
+        })
+    }
+}
+
+impl ToJson for Todo {
+    fn to_json(&self) -> Json {
+        // Leave `id` out, so the database makes one.
+        Json::object()
+            .set("title", self.title.as_str())
+            .set("done", self.done)
+    }
+}
 
 fn run() -> supabase::Result<()> {
     let url =
@@ -28,39 +66,46 @@ fn run() -> supabase::Result<()> {
     };
     let client = Client::new(url.as_str(), key.as_str())?;
 
-    let added = client
+    let new_todos = vec![Todo::new("Try Rattle"), Todo::new("Prove the JSON parser")];
+    let added: Vec<Todo> = client
         .from("todos")
-        .insert(
-            Json::array()
-                .push(Json::object().set("title", "Try Rattle"))
-                .push(Json::object().set("title", "Prove the JSON parser")),
-        )
-        .select("id,title")
-        .execute()?;
-    println!("added: {}", added);
+        .insert(new_todos.to_json())
+        .select("id,title,done")
+        .execute_as()?;
+    println!("added: {:?}", added);
 
-    let first_id = match added.at(0).and_then(|row| row.get("id")) {
-        Some(id) => id.to_json_string(),
-        None => return Ok(()),
-    };
-    client
-        .from("todos")
-        .update(Json::object().set("done", true))
-        .eq("id", first_id.as_str())
-        .execute()?;
+    if let Some(id) = added.first().and_then(|todo| todo.id) {
+        client
+            .from("todos")
+            .update(Json::object().set("done", true))
+            .eq("id", id.to_string().as_str())
+            .returning_minimal()
+            .execute()?;
+    }
 
-    let (open, total) = client
+    let open: Vec<Todo> = client
         .from("todos")
         .select("id,title,done")
         .eq("done", "false")
         .order("id", true)
-        .count_exact()
-        .execute_with_count()?;
-    println!("open todos: {}", open);
-    println!("total open: {:?}", total);
+        .execute_as()?;
+    for todo in open.iter() {
+        println!("open: #{:?} {}", todo.id, todo.title);
+    }
 
-    let removed = client.from("todos").delete().eq("done", "true").execute()?;
-    println!("removed: {}", removed);
+    let (_, total) = client
+        .from("todos")
+        .count_exact()
+        .head()
+        .execute_with_count()?;
+    println!("rows in todos: {:?}", total);
+
+    let removed: Vec<Todo> = client
+        .from("todos")
+        .delete()
+        .eq("done", "true")
+        .execute_as()?;
+    println!("removed {} done todo(s)", removed.len());
     Ok(())
 }
 

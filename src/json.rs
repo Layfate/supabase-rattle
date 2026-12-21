@@ -479,8 +479,7 @@ impl<T: FromJson> FromJson for Vec<T> {
             None => return Err(expected("an array", json)),
         };
         let mut out = Vec::new();
-        let mut index = 0;
-        for item in items.iter() {
+        for (index, item) in items.iter().enumerate() {
             match T::from_json(item) {
                 Ok(value) => out.push(value),
                 Err(Error::Json(why)) => {
@@ -488,7 +487,6 @@ impl<T: FromJson> FromJson for Vec<T> {
                 }
                 Err(other) => return Err(other),
             }
-            index += 1;
         }
         Ok(out)
     }
