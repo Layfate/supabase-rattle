@@ -35,6 +35,7 @@ mod error;
 pub mod functions;
 pub mod http;
 pub mod json;
+pub mod management;
 pub mod pkce;
 pub mod postgrest;
 mod random;
@@ -64,6 +65,7 @@ pub use error::{ApiError, Error, Result};
 pub use functions::{FunctionRegion, Functions, InvokeBody, InvokeOptions};
 pub use http::{Limits, Response};
 pub use json::{FromJson, Json, ToJson};
+pub use management::{ApiKeyType, ManagementClient};
 pub use postgrest::QueryBuilder;
 pub use realtime::{
     ChangeEvent, ChannelConfig, PostgresChange, PostgresChanges, Realtime, RealtimeConnection,

@@ -60,6 +60,16 @@ jobs:
         run: cargo test integration_tests -- --test-threads=4
         env:
           SUPABASE_INTEGRATION: "1"
+          SUPABASE_GENERATED_TYPES: ${{ runner.temp }}/db.rs
+      - name: Build and run the examples against the stack
+        env:
+          SUPABASE_KEY: ${{ env.SUPABASE_SECRET_KEY }}
+        run: |
+          # Types generated from the live schema must compile and work.
+          cp "$RUNNER_TEMP/db.rs" examples/typed/src/db.rs
+          cargo run --example typed
+          cargo run --example ping
+          cargo run --example ping -- /rest/v1/notes?limit=1
       - name: Supabase logs on failure
         if: failure()
         run: |
