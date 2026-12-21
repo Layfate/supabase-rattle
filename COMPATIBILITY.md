@@ -50,5 +50,27 @@ their releases.
 | Management API | separate package | – | ✅ optional module (mock only) |
 | GraphQL | via fetch | – | – |
 
-Benchmarks against supabase-js and supabase-go run in
-`.github/workflows/bench.yml`; results appear in that run's summary.
+## Benchmarks
+
+`.github/workflows/bench.yml` runs the same operations with each SDK, in
+turn, against one local Supabase stack on one GitHub runner, 300 times each
+after a warm-up. One run, for v0.4.0 (milliseconds, lower is better):
+
+| Operation | supabase-rattle p50 / p95 | supabase-go p50 / p95 | supabase-js p50 / p95 |
+|---|---|---|---|
+| insert one row | **0.90** / 1.47 | 0.99 / 3.08 | 1.51 / 4.39 |
+| select 10 rows | **0.77** / 1.01 | 0.89 / 1.01 | 1.24 / 1.51 |
+| RPC | **0.73** / 0.87 | 0.81 / 1.13 | 1.20 / 1.41 |
+| parse 1,000 JSON rows (no network) | 0.49 / 0.51 | 1.10 / 1.92 | **0.18** / 0.23 |
+
+Read this with care:
+
+- **It is not Rattle.** CI can't build with Rattle yet, so supabase-rattle
+  here is the same source compiled by stock `rustc --release`. Rattle's own
+  code generation may be faster or slower.
+- Against a local stack, a request is dominated by Supabase's own work and
+  the loopback round trip; over the internet, network latency swamps all of
+  these differences.
+- supabase-js parses JSON with V8's built-in parser, written in C++; the
+  other two parse in their own language.
+- One run on a shared VM is noisy. Run the workflow again to compare.
