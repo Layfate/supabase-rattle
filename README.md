@@ -9,7 +9,7 @@
   <a href="https://github.com/Layfate/supabase-rattle/actions/workflows/fuzz.yml"><img src="https://github.com/Layfate/supabase-rattle/actions/workflows/fuzz.yml/badge.svg" alt="Fuzz"></a>
 </p>
 
-A [Supabase](https://supabase.com) client for [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like language that proves programs correct down to machine code. It is in the spirit of [nedpals/supabase-go](https://github.com/nedpals/supabase-go).
+A [Supabase](https://supabase.com) client for [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like language that proves programs correct down to machine code.
 
 It covers the database (PostgREST), Auth (including MFA, anonymous sign-in and self-refreshing sessions), Storage (including resumable uploads), Edge Functions, Realtime (Broadcast, Presence, Postgres Changes) and the Management API. It has **no dependencies**: Rattle has no package registry, so HTTP/1.1, JSON, WebSockets, base64, SHA-1 and SHA-256 are written here on top of Rattle's `std::net::TcpStream`.
 
@@ -50,7 +50,7 @@ An **experimental** SDK for a research-preview language. Don't use it in product
 - **HTTPS goes through a bridge.** Rattle's `std` has no TLS, and this SDK doesn't write its own. `https://` projects work through `tools/tls-bridge`, a small rustls proxy on 127.0.0.1. See [docs/TLS.md](docs/TLS.md). Local stacks (`http://127.0.0.1:54321`) need nothing.
 - **Linux only**, like Rattle. On Windows, use WSL.
 
-The [roadmap](ROADMAP.md) has the details, and the [compatibility matrix](COMPATIBILITY.md) compares it with supabase-js and supabase-go.
+The [roadmap](ROADMAP.md) has the details, and the [compatibility matrix](COMPATIBILITY.md) compares it with the official Supabase SDKs.
 
 ## Install
 
@@ -243,14 +243,14 @@ let rows = management.run_query("abcdefghijklmnop", "select count(*) from todos"
 | [`examples/typed`](examples/typed/src/main.rs) | Generated types and `client.table::<T>()` |
 | [`examples/gen_types`](examples/gen_types/src/main.rs) | The type generator |
 | [`examples/ping`](examples/ping/src/main.rs) | Checking a project or a TLS bridge |
-| [`examples/bench`](examples/bench/src/main.rs) | The benchmark (with `bench/js` and `bench/go`) |
+| [`examples/bench`](examples/bench/src/main.rs) | The benchmark |
 
 ## More
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it fits together
 - [VERIFICATION.md](VERIFICATION.md): what is proved, tested and assumed
 - [SECURITY.md](SECURITY.md): reporting problems, and how secrets are handled
-- [COMPATIBILITY.md](COMPATIBILITY.md): next to supabase-js and supabase-go
+- [COMPATIBILITY.md](COMPATIBILITY.md): feature coverage next to the official Supabase SDKs
 - [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md)
 - API reference: `cargo doc --open`, or the [published docs](https://layfate.github.io/supabase-rattle/supabase/)
 
