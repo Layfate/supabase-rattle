@@ -1135,3 +1135,57 @@ fn invokes_functions_with_options_and_transforms_images() {
         Json::parse("{\"expiresIn\":60,\"transform\":{\"width\":100,\"height\":80,\"resize\":\"contain\",\"quality\":70}}").unwrap()
     );
 }
+
+#[test]
+fn calls_the_management_api() {
+    let (url, seen) = serve(vec![
+        json_response("200 OK", "[{\"id\":\"abc\",\"name\":\"app\"}]"),
+        json_response(
+            "201 Created",
+            "{\"id\":\"k1\",\"type\":\"secret\",\"api_key\":\"sb_secret_new\"}",
+        ),
+        json_response("201 Created", "[{\"n\":1}]"),
+        json_response("401 Unauthorized", "{\"message\":\"Unauthorized\"}"),
+    ]);
+    let management = crate::ManagementClient::with_base(
+        url.as_str(),
+        "sbp_token",
+        crate::ClientOptions::default(),
+    )
+    .unwrap();
+    assert!(!format!("{:?}", management).contains("sbp_token"));
+    let projects = management.list_projects().unwrap();
+    assert_eq!(
+        projects.at(0).unwrap().str_field("id").as_deref(),
+        Some("abc")
+    );
+    let request = seen.recv().unwrap();
+    assert_eq!(request.request_line(), "GET /v1/projects HTTP/1.1");
+    assert!(request.has_header("Authorization: Bearer sbp_token"));
+    assert!(!request.head.to_ascii_lowercase().contains("apikey"));
+
+    let key = management
+        .create_api_key("abc", crate::ApiKeyType::Secret, "ci", None)
+        .unwrap();
+    assert_eq!(key.str_field("type").as_deref(), Some("secret"));
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        "POST /v1/projects/abc/api-keys HTTP/1.1"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&request.body),
+        "{\"type\":\"secret\",\"name\":\"ci\"}"
+    );
+
+    let rows = management.run_query("abc", "select 1 as n").unwrap();
+    assert_eq!(rows, Json::parse("[{\"n\":1}]").unwrap());
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "POST /v1/projects/abc/database/query HTTP/1.1"
+    );
+    assert_eq!(
+        management.list_organizations().unwrap_err().status(),
+        Some(401)
+    );
+}

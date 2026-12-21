@@ -434,3 +434,344 @@ fn invokes_edge_functions() {
         Some("Hi Rattle")
     );
 }
+
+/// A TOTP code (RFC 6238, SHA-1, 6 digits, 30 s) for a base32 secret.
+fn totp(secret: &str, unix_time: u64) -> String {
+    let mut bits: u64 = 0;
+    let mut count = 0;
+    let mut key = Vec::new();
+    for character in secret.chars() {
+        let value = match character {
+            'A'..='Z' => character as u64 - 'A' as u64,
+            '2'..='7' => character as u64 - '2' as u64 + 26,
+            _ => continue,
+        };
+        bits = (bits << 5) | value;
+        count += 5;
+        if count >= 8 {
+            count -= 8;
+            key.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    let digest = crate::sha1::hmac_sha1(key.as_slice(), &(unix_time / 30).to_be_bytes());
+    let offset = (digest[19] & 0x0f) as usize;
+    let code = ((digest[offset] as u32 & 0x7f) << 24)
+        | ((digest[offset + 1] as u32) << 16)
+        | ((digest[offset + 2] as u32) << 8)
+        | (digest[offset + 3] as u32);
+    format!("{:06}", code % 1_000_000)
+}
+
+#[test]
+fn computes_rfc_6238_codes() {
+    // RFC 6238's SHA-1 vector, truncated to 6 digits.
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    assert_eq!(totp(secret, 59), "287082");
+    assert_eq!(totp(secret, 1111111109), "081804");
+}
+
+#[test]
+fn signs_in_anonymously_and_upgrades_with_mfa() {
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let client = stack.public();
+    let auth = client.auth();
+    let anonymous = auth.sign_in_anonymously(Json::object(), None).unwrap();
+    assert!(anonymous.is_anonymous());
+    assert_eq!(
+        anonymous.claims().unwrap().str_field("role").as_deref(),
+        Some("authenticated")
+    );
+
+    let (_, session) = new_user(&client);
+    let token = session.access_token.as_str();
+    let mfa = auth.mfa();
+    let enrolled = mfa
+        .enroll_totp(token, Some("test phone"), Some("rattle"))
+        .unwrap();
+    assert!(enrolled.uri.starts_with("otpauth://totp/"));
+    let now = crate::sync::now_seconds();
+    let upgraded = mfa
+        .challenge_and_verify(
+            token,
+            enrolled.id.as_str(),
+            totp(enrolled.secret.as_str(), now).as_str(),
+        )
+        .unwrap();
+    let level = mfa.assurance_level(upgraded.access_token.as_str()).unwrap();
+    assert_eq!(level.current, "aal2");
+    assert!(level.methods.contains(&"totp".to_string()));
+    let factors = mfa.list_factors(upgraded.access_token.as_str()).unwrap();
+    assert!(
+        factors
+            .iter()
+            .any(|factor| factor.id == enrolled.id && factor.is_verified())
+    );
+    mfa.unenroll(upgraded.access_token.as_str(), enrolled.id.as_str())
+        .unwrap();
+}
+
+#[test]
+fn session_manager_refreshes_against_auth() {
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let client = stack.public();
+    let (email, _) = new_user(&client);
+    let store = std::sync::Arc::new(crate::MemoryStore::new());
+    // A margin past the token's whole life forces a refresh on every use.
+    let manager = crate::SessionManager::new(client.clone(), store)
+        .unwrap()
+        .refresh_margin(1_000_000);
+    let first = manager
+        .sign_in(email.as_str(), "a-long-test-password-1")
+        .unwrap();
+    let token = manager.access_token().unwrap();
+    assert_ne!(token, first.access_token);
+    let rows = manager
+        .client()
+        .unwrap()
+        .from("todos")
+        .select("*")
+        .execute()
+        .unwrap();
+    assert_eq!(rows, Json::array());
+    manager.sign_out(crate::SignOutScope::Global).unwrap();
+    assert!(manager.access_token().is_err());
+}
+
+#[test]
+fn realtime_broadcasts_and_streams_changes() {
+    use crate::{ChannelConfig, PostgresChanges, RealtimeEvent};
+    use std::time::{Duration, Instant};
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let client = stack.admin();
+    let topic = unique("room");
+    let mut realtime = client.realtime().connect().unwrap();
+    realtime
+        .join(
+            topic.as_str(),
+            ChannelConfig::default()
+                .broadcast_self(true)
+                .presence_key("tester")
+                .postgres_changes(PostgresChanges::all("public", Some("notes"))),
+        )
+        .unwrap();
+    realtime
+        .track(topic.as_str(), Json::object().set("status", "online"))
+        .unwrap();
+    realtime
+        .broadcast(topic.as_str(), "ping", Json::object().set("n", 1))
+        .unwrap();
+    let body = unique("realtime");
+    client
+        .from("notes")
+        .insert(Json::object().set("body", body.as_str()))
+        .returning_minimal()
+        .execute()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut got_broadcast = false;
+    let mut got_change = false;
+    let mut got_presence = false;
+    while Instant::now() < deadline && !(got_broadcast && got_change && got_presence) {
+        match realtime
+            .next_event(Some(Duration::from_millis(500)))
+            .unwrap()
+        {
+            Some(RealtimeEvent::Broadcast { event, payload, .. }) => {
+                assert_eq!(event, "ping");
+                assert_eq!(payload.get("n"), Some(&Json::from(1i64)));
+                got_broadcast = true;
+            }
+            Some(RealtimeEvent::PostgresChange { change, .. }) => {
+                if change.record.str_field("body") == Some(body.clone()) {
+                    assert_eq!(change.event_type, "INSERT");
+                    got_change = true;
+                }
+            }
+            Some(RealtimeEvent::PresenceSync { .. }) => {
+                got_presence = realtime
+                    .presence(topic.as_str())
+                    .map(|state| state.contains_key("tester"))
+                    .unwrap_or(false)
+                    || got_presence;
+            }
+            _ => {}
+        }
+    }
+    assert!(got_broadcast, "no broadcast");
+    assert!(got_change, "no postgres change");
+    assert!(got_presence, "no presence");
+    client
+        .from("notes")
+        .delete()
+        .eq("body", body.as_str())
+        .execute()
+        .unwrap();
+    realtime.close().unwrap();
+}
+
+#[test]
+fn uploads_resumably_to_storage() {
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let storage = stack.admin().storage();
+    let bucket = unique("tus");
+    storage.create_bucket(bucket.as_str(), false).unwrap();
+    let files = storage.from(bucket.as_str());
+    let data: Vec<u8> = (0..100_000u32).map(|index| (index % 253) as u8).collect();
+    let mut reader = std::io::Cursor::new(data.clone());
+    let key = files
+        .upload_resumable(
+            "big/data.bin",
+            &mut reader,
+            data.len() as u64,
+            &FileOptions::new("application/octet-stream"),
+        )
+        .unwrap();
+    assert_eq!(key, format!("{}/big/data.bin", bucket));
+    assert_eq!(files.download("big/data.bin").unwrap(), data);
+    files.remove(&["big/data.bin"]).unwrap();
+    storage.delete_bucket(bucket.as_str()).unwrap();
+}
+
+#[test]
+fn invokes_functions_with_options() {
+    use crate::functions::{FunctionRegion, InvokeOptions};
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let functions = stack.public().functions();
+    let reply = functions
+        .invoke_with_options(
+            "hello",
+            &InvokeOptions::default()
+                .json(Json::object().set("name", "Ana"))
+                .header("x-custom", "yes")
+                .region(FunctionRegion::UsEast1)
+                .timeout_seconds(20),
+        )
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(reply.str_field("greeting").as_deref(), Some("Hi Ana"));
+    assert_eq!(reply.str_field("custom").as_deref(), Some("yes"));
+    assert_eq!(reply.str_field("region").as_deref(), Some("us-east-1"));
+
+    let binary = functions
+        .invoke_with_options(
+            "hello",
+            &InvokeOptions::default()
+                .method(crate::http::Method::Get)
+                .header("Accept", "application/octet-stream"),
+        )
+        .unwrap();
+    assert_eq!(binary.body, vec![0, 1, 2, 254, 255]);
+}
+
+#[test]
+fn generates_types_from_the_live_schema() {
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let openapi = crate::codegen::fetch_openapi(&stack.admin(), None).unwrap();
+    let source = crate::codegen::generate(&openapi).unwrap();
+    assert!(source.contains("pub struct Todos {"), "{}", source);
+    assert!(source.contains("pub struct NotesInsert {"));
+    assert!(source.contains("    pub title: String,\n"));
+    // The generated file must match the one the typed example builds with.
+    if let Ok(path) = std::env::var("SUPABASE_GENERATED_TYPES") {
+        std::fs::write(path, source).unwrap();
+    }
+}
+
+#[test]
+fn typed_queries_round_trip() {
+    use crate::typed::Table;
+    struct Note {
+        id: i64,
+        body: String,
+        score: i32,
+    }
+    struct NewNote {
+        body: String,
+        score: i32,
+    }
+    impl crate::FromJson for Note {
+        fn from_json(json: &Json) -> crate::Result<Note> {
+            Ok(Note {
+                id: json.field("id")?,
+                body: json.field("body")?,
+                score: json.field("score")?,
+            })
+        }
+    }
+    impl crate::ToJson for Note {
+        fn to_json(&self) -> Json {
+            Json::object()
+                .set("id", self.id)
+                .set("body", self.body.as_str())
+                .set("score", self.score)
+        }
+    }
+    impl crate::ToJson for NewNote {
+        fn to_json(&self) -> Json {
+            Json::object()
+                .set("body", self.body.as_str())
+                .set("score", self.score)
+        }
+    }
+    impl Table for Note {
+        const NAME: &'static str = "notes";
+        type Insert = NewNote;
+    }
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let client = stack.admin();
+    let body = unique("typed");
+    let added = client
+        .table::<Note>()
+        .insert(&[
+            NewNote {
+                body: format!("{}-a", body),
+                score: 3,
+            },
+            NewNote {
+                body: format!("{}-b", body),
+                score: 9,
+            },
+        ])
+        .unwrap();
+    assert_eq!(added.len(), 2);
+    let pattern = format!("{}-%", body);
+    let (page, total) = client
+        .table::<Note>()
+        .with(|query| query.like("body", pattern.as_str()))
+        .order("score", false)
+        .range(0, 0)
+        .execute_page()
+        .unwrap();
+    assert_eq!(total, Some(2));
+    assert_eq!(page[0].score, 9);
+    let gone = client
+        .table::<Note>()
+        .with(|query| query.like("body", pattern.as_str()))
+        .delete()
+        .unwrap();
+    assert_eq!(gone.len(), 2);
+}
