@@ -13,7 +13,7 @@
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::http::{Method, Request};
-use crate::json::Json;
+use crate::json::{FromJson, Json};
 use crate::url::{encode_component, query_string};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,7 +27,9 @@ pub struct QueryBuilder {
     prefer: Vec<String>,
     schema: Option<String>,
     single: bool,
+    maybe_single: bool,
     counted: bool,
+    csv: bool,
 }
 
 impl QueryBuilder {
@@ -41,7 +43,9 @@ impl QueryBuilder {
             prefer: Vec::new(),
             schema: None,
             single: false,
+            maybe_single: false,
             counted: false,
+            csv: false,
         }
     }
 
@@ -124,6 +128,14 @@ impl QueryBuilder {
         self.filter(column, "eq", value)
     }
 
+    /// An `eq` for each pair, as `match_columns(&[("city", "Oslo"), ("active", "true")])`.
+    pub fn match_columns(mut self, pairs: &[(&str, &str)]) -> QueryBuilder {
+        for pair in pairs.iter() {
+            self = self.eq(pair.0, pair.1);
+        }
+        self
+    }
+
     pub fn neq(self, column: &str, value: &str) -> QueryBuilder {
         self.filter(column, "neq", value)
     }
@@ -189,6 +201,16 @@ impl QueryBuilder {
         self.filter(column, "cs", value)
     }
 
+    /// Array or range column is contained by these values, as `contained_by("tags", "{a,b,c}")`.
+    pub fn contained_by(self, column: &str, value: &str) -> QueryBuilder {
+        self.filter(column, "cd", value)
+    }
+
+    /// Array or range column shares an element with these, as `overlaps("tags", "{a,b}")`.
+    pub fn overlaps(self, column: &str, value: &str) -> QueryBuilder {
+        self.filter(column, "ov", value)
+    }
+
     /// Full-text search with `websearch_to_tsquery`.
     pub fn text_search(self, column: &str, query: &str) -> QueryBuilder {
         self.filter(column, "wfts", query)
@@ -240,6 +262,39 @@ impl QueryBuilder {
         self
     }
 
+    /// Expects at most one row: returns it as an object, or `null` if there is
+    /// none. Several rows are an error.
+    pub fn maybe_single(mut self) -> QueryBuilder {
+        self.maybe_single = true;
+        self
+    }
+
+    /// Sends a `HEAD` request, so no rows come back. With
+    /// [`QueryBuilder::count_exact`], it counts rows cheaply:
+    /// `client.from("todos").count_exact().head().execute_with_count()?.1`.
+    pub fn head(mut self) -> QueryBuilder {
+        self.method = Method::Head;
+        self.body = None;
+        self
+    }
+
+    /// After an insert, update, upsert or delete, return nothing instead of
+    /// the changed rows. That is faster, and needs no `SELECT` permission.
+    pub fn returning_minimal(mut self) -> QueryBuilder {
+        for each in self.prefer.iter_mut() {
+            if each.as_str() == "return=representation" {
+                *each = "return=minimal".to_string();
+            }
+        }
+        self
+    }
+
+    /// Asks for the rows as CSV, for [`QueryBuilder::execute_text`].
+    pub fn csv(mut self) -> QueryBuilder {
+        self.csv = true;
+        self
+    }
+
     /// Asks PostgREST to count every matching row, for
     /// [`QueryBuilder::execute_with_count`].
     pub fn count_exact(mut self) -> QueryBuilder {
@@ -273,8 +328,14 @@ impl QueryBuilder {
         }
         if self.single {
             request.set_header("Accept", "application/vnd.pgrst.object+json");
+        } else if self.csv {
+            request.set_header("Accept", "text/csv");
         }
-        if let Some(schema) = &self.schema {
+        let schema = match &self.schema {
+            Some(schema) => Some(schema.clone()),
+            None => self.client.options().schema.clone(),
+        };
+        if let Some(schema) = &schema {
             let header = if self.method == Method::Get || self.method == Method::Head {
                 "Accept-Profile"
             } else {
@@ -288,10 +349,17 @@ impl QueryBuilder {
         }
     }
 
-    /// Runs the query and returns the rows (or the row, after `single`).
+    /// Runs the query and returns the rows (or the row, after `single` or
+    /// `maybe_single`).
     pub fn execute(&self) -> Result<Json> {
         let response = self.build().send()?.error_for_status()?;
-        response.json()
+        self.shape(response.json()?)
+    }
+
+    /// Runs the query and reads the result as `T`, such as `Vec<Todo>`, or
+    /// `Todo` after `single`, or `Option<Todo>` after `maybe_single`.
+    pub fn execute_as<T: FromJson>(&self) -> Result<T> {
+        T::from_json(&self.execute()?)
     }
 
     /// Runs the query and also returns the total count, after `count_exact`.
@@ -301,7 +369,32 @@ impl QueryBuilder {
             Some(range) => parse_count(range)?,
             None => None,
         };
-        Ok((response.json()?, count))
+        Ok((self.shape(response.json()?)?, count))
+    }
+
+    /// Runs the query and returns the body as text, as after `csv`.
+    pub fn execute_text(&self) -> Result<String> {
+        self.build().send()?.error_for_status()?.text()
+    }
+
+    /// Applies `maybe_single` to the rows that came back.
+    fn shape(&self, rows: Json) -> Result<Json> {
+        if !self.maybe_single {
+            return Ok(rows);
+        }
+        match rows {
+            Json::Array(mut items) => {
+                if items.len() > 1 {
+                    return Err(Error::Api {
+                        status: 406,
+                        message: format!("expected at most one row, got {}", items.len()),
+                        body: String::new(),
+                    });
+                }
+                Ok(items.pop().unwrap_or(Json::Null))
+            }
+            other => Ok(other),
+        }
     }
 }
 
@@ -478,6 +571,51 @@ mod tests {
             request.url,
             "http://localhost:54321/rest/v1/people?status=not.eq.gone&or=%28age.lt.18%2Cage.gt.65%29&name=ilike.%25ann%25&deleted_at=is.null&offset=20&limit=10"
         );
+    }
+
+    #[test]
+    fn builds_newer_modifiers() {
+        let client = Client::with_options(
+            "http://localhost:54321",
+            "anon",
+            crate::ClientOptions::default().schema("api"),
+        )
+        .unwrap();
+        let request = client
+            .from("todos")
+            .match_columns(&[("city", "Oslo"), ("active", "true")])
+            .overlaps("tags", "{a,b}")
+            .contained_by("tags", "{a,b,c}")
+            .count_exact()
+            .head()
+            .build();
+        assert_eq!(request.method, Method::Head);
+        assert_eq!(
+            request.url,
+            "http://localhost:54321/rest/v1/todos?city=eq.Oslo&active=eq.true&tags=ov.%7Ba%2Cb%7D&tags=cd.%7Ba%2Cb%2Cc%7D"
+        );
+        assert_eq!(request.header_value("Accept-Profile"), Some("api"));
+
+        let request = client
+            .from("todos")
+            .insert(Json::object())
+            .returning_minimal()
+            .build();
+        assert_eq!(request.header_value("Prefer"), Some("return=minimal"));
+        assert_eq!(request.header_value("Content-Profile"), Some("api"));
+
+        let request = client.from("todos").select("*").csv().build();
+        assert_eq!(request.header_value("Accept"), Some("text/csv"));
+    }
+
+    #[test]
+    fn shapes_maybe_single() {
+        let query = client().from("todos").maybe_single();
+        assert_eq!(query.shape(Json::array()).unwrap(), Json::Null);
+        let one = Json::array().push(Json::object().set("id", 1));
+        assert_eq!(query.shape(one).unwrap(), Json::object().set("id", 1));
+        let two = Json::array().push(Json::Null).push(Json::Null);
+        assert!(query.shape(two).is_err());
     }
 
     #[test]

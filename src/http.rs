@@ -14,8 +14,11 @@ use std::time::Duration;
 
 const USER_AGENT: &str = "supabase-rattle/0.1";
 
-/// How long a connection may wait for the server.
-const TIMEOUT_SECONDS: u64 = 30;
+/// How long a connection may wait for the server, by default.
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
+
+/// The largest response we read, by default: 64 MiB.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The longest a chunk-size line may be, so junk can't make us scan forever.
 const MAX_LINE: usize = 1024;
@@ -43,6 +46,25 @@ impl Method {
     }
 }
 
+/// Bounds on one exchange, so a slow or misbehaving server can't hang the
+/// program or fill its memory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// Seconds that a connect, read or write may wait. 0 means forever.
+    pub timeout_seconds: u64,
+    /// The most bytes of response, headers included, that we read.
+    pub max_response_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub method: Method,
@@ -50,6 +72,7 @@ pub struct Request {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub limits: Limits,
 }
 
 impl Request {
@@ -59,6 +82,7 @@ impl Request {
             url: url.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
+            limits: Limits::default(),
         }
     }
 
@@ -100,15 +124,37 @@ impl Request {
         let wire = encode_request(self, &url);
 
         let mut stream = TcpStream::connect((url.host.as_str(), url.port))?;
-        let timeout = Some(Duration::from_secs(TIMEOUT_SECONDS));
+        let timeout = if self.limits.timeout_seconds == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(self.limits.timeout_seconds))
+        };
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
         stream.write_all(wire.as_slice())?;
         stream.flush()?;
 
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw)?;
+        let raw = read_capped(&mut stream, self.limits.max_response_bytes)?;
         parse_response(raw.as_slice(), self.method == Method::Head)
+    }
+}
+
+/// Reads to the end of the stream, refusing more than `max` bytes.
+fn read_capped<R: Read>(stream: &mut R, max: usize) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let count = stream.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(raw);
+        }
+        if raw.len().saturating_add(count) > max {
+            return Err(Error::Protocol(format!(
+                "the response is larger than the limit of {} bytes",
+                max
+            )));
+        }
+        raw.extend_from_slice(&buffer[..count]);
     }
 }
 
@@ -517,6 +563,13 @@ mod tests {
             }
             other => panic!("unexpected {:?}", other),
         }
+    }
+
+    #[test]
+    fn caps_response_size() {
+        let data = vec![b'x'; 100];
+        assert_eq!(read_capped(&mut data.as_slice(), 100).unwrap().len(), 100);
+        assert!(read_capped(&mut data.as_slice(), 99).is_err());
     }
 
     #[test]

@@ -19,9 +19,15 @@
 //! local stack from `supabase start` serves. `https://` gives
 //! [`Error::TlsNotSupported`].
 
+// Rattle's dialect is stricter than rustc about some sugar, so the code keeps
+// a few spellings that clippy would shorten. Rattle erases lint attributes.
+#![allow(clippy::explicit_auto_deref)]
+#![allow(clippy::collapsible_if)]
+
 pub mod auth;
 mod client;
 mod error;
+pub mod functions;
 pub mod http;
 pub mod json;
 pub mod postgrest;
@@ -32,8 +38,10 @@ pub mod url;
 mod mock_tests;
 
 pub use auth::{Auth, Session, SignUp, User};
-pub use client::Client;
+pub use client::{Client, ClientOptions};
 pub use error::{Error, Result};
-pub use json::Json;
+pub use functions::Functions;
+pub use http::{Limits, Response};
+pub use json::{FromJson, Json, ToJson};
 pub use postgrest::QueryBuilder;
 pub use storage::{Bucket, BucketApi, FileObject, FileOptions, Storage};
