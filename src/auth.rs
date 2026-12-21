@@ -9,8 +9,9 @@
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::http::Method;
-use crate::json::{FromJson, Json};
+use crate::json::{FromJson, Json, ToJson};
 use crate::pkce;
+use crate::sync::now_seconds;
 use crate::url::{encode_component, query_string};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,14 +35,199 @@ impl FromJson for User {
     }
 }
 
+impl User {
+    pub fn is_anonymous(&self) -> bool {
+        self.raw
+            .get("is_anonymous")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// The sign-in methods linked to the user, such as email and GitHub.
+    pub fn identities(&self) -> Result<Vec<Identity>> {
+        match self.raw.get("identities") {
+            Some(Json::Array(_)) => {
+                Vec::<Identity>::from_json(self.raw.get("identities").unwrap_or(&Json::Null))
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The user's MFA factors, verified or not.
+    pub fn factors(&self) -> Result<Vec<Factor>> {
+        match self.raw.get("factors") {
+            Some(Json::Array(_)) => {
+                Vec::<Factor>::from_json(self.raw.get("factors").unwrap_or(&Json::Null))
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+/// One way a user can sign in, such as `email` or `github`.
 #[derive(Debug, Clone, PartialEq)]
+pub struct Identity {
+    /// The id to pass to [`Auth::unlink_identity`].
+    pub identity_id: String,
+    pub provider: String,
+    pub email: Option<String>,
+    pub raw: Json,
+}
+
+impl FromJson for Identity {
+    fn from_json(json: &Json) -> Result<Identity> {
+        let identity_id = match json.str_field("identity_id") {
+            Some(id) => id,
+            None => json.field::<String>("id")?,
+        };
+        Ok(Identity {
+            identity_id,
+            provider: json.field("provider")?,
+            email: json
+                .get("identity_data")
+                .and_then(|data| data.str_field("email")),
+            raw: json.clone(),
+        })
+    }
+}
+
+/// An MFA factor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Factor {
+    pub id: String,
+    /// `"totp"` or `"phone"`.
+    pub factor_type: String,
+    /// `"verified"` once a code has been checked, else `"unverified"`.
+    pub status: String,
+    pub friendly_name: Option<String>,
+}
+
+impl FromJson for Factor {
+    fn from_json(json: &Json) -> Result<Factor> {
+        Ok(Factor {
+            id: json.field("id")?,
+            factor_type: json.field("factor_type")?,
+            status: json.field("status")?,
+            friendly_name: json.field("friendly_name")?,
+        })
+    }
+}
+
+impl Factor {
+    pub fn is_verified(&self) -> bool {
+        self.status == "verified"
+    }
+}
+
+/// A new TOTP factor: show `qr_code` (an SVG) or `uri` to the user, then
+/// confirm it with a code from their app.
+#[derive(Clone, PartialEq)]
+pub struct TotpEnrollment {
+    pub id: String,
+    pub qr_code: String,
+    /// The shared secret, in base32. Treat it like a password.
+    pub secret: String,
+    /// The `otpauth://` URI that authenticator apps read.
+    pub uri: String,
+}
+
+impl std::fmt::Debug for TotpEnrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpEnrollment")
+            .field("id", &self.id)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
+/// How strongly the user has proven who they are (`aal1` = one factor,
+/// `aal2` = two).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssuranceLevel {
+    /// The level of the current session.
+    pub current: String,
+    /// The level the user could reach: `aal2` if they have a verified factor.
+    pub next: String,
+    /// How the session was established, as `["password", "totp"]`.
+    pub methods: Vec<String>,
+}
+
+/// Which sessions [`Auth::sign_out_with_scope`] ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SignOutScope {
+    /// Every session of the user.
+    Global,
+    /// Only this one.
+    Local,
+    /// Every session but this one.
+    Others,
+}
+
+impl SignOutScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SignOutScope::Global => "global",
+            SignOutScope::Local => "local",
+            SignOutScope::Others => "others",
+        }
+    }
+}
+
+/// A signed-in user's tokens. `Debug` prints neither token.
+#[derive(Clone, PartialEq)]
 pub struct Session {
     pub access_token: String,
     pub refresh_token: String,
     pub token_type: String,
-    /// Seconds until `access_token` expires.
+    /// Seconds that `access_token` was valid for when issued.
     pub expires_in: u64,
+    /// When `access_token` expires, in seconds since the Unix epoch.
+    pub expires_at: u64,
     pub user: User,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("access_token", &"[redacted]")
+            .field("refresh_token", &"[redacted]")
+            .field("token_type", &self.token_type)
+            .field("expires_at", &self.expires_at)
+            .field("user_id", &self.user.id)
+            .finish()
+    }
+}
+
+impl Session {
+    /// Whether the access token expires within `seconds` from now.
+    pub fn expires_within(&self, seconds: u64) -> bool {
+        self.expires_at <= now_seconds().saturating_add(seconds)
+    }
+
+    /// The access token's claims, such as `sub`, `role`, `aal` and `amr`.
+    /// They're decoded, not verified: the server checks the signature.
+    pub fn claims(&self) -> Result<Json> {
+        jwt_claims(self.access_token.as_str())
+    }
+
+    /// Whether the user signed in anonymously.
+    pub fn is_anonymous(&self) -> bool {
+        self.user.is_anonymous()
+    }
+}
+
+/// Decodes the claims of a JWT, without checking its signature.
+pub fn jwt_claims(token: &str) -> Result<Json> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return Err(Error::InvalidInput("a JWT has three parts".to_string()));
+    }
+    match crate::base64::decode(parts[1]) {
+        Some(bytes) => Json::parse_bytes(bytes.as_slice()),
+        None => Err(Error::InvalidInput(
+            "the JWT's claims aren't base64".to_string(),
+        )),
+    }
 }
 
 impl FromJson for Session {
@@ -58,18 +244,43 @@ impl FromJson for Session {
             Some(user) => User::from_json(user)?,
             None => return Err(Error::Json("the session has no \"user\"".to_string())),
         };
+        let expires_in = json
+            .get("expires_in")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        // Prefer the server's clock, then the token's own expiry.
+        let expires_at = match json.get("expires_at").and_then(|value| value.as_u64()) {
+            Some(at) => at,
+            None => match jwt_claims(access_token.as_str())
+                .ok()
+                .and_then(|claims| claims.get("exp").and_then(|exp| exp.as_u64()))
+            {
+                Some(exp) => exp,
+                None => now_seconds().saturating_add(expires_in),
+            },
+        };
         Ok(Session {
             access_token,
             refresh_token: json.str_field("refresh_token").unwrap_or_default(),
             token_type: json
                 .str_field("token_type")
                 .unwrap_or_else(|| "bearer".to_string()),
-            expires_in: json
-                .get("expires_in")
-                .and_then(|value| value.as_u64())
-                .unwrap_or(0),
+            expires_in,
+            expires_at,
             user,
         })
+    }
+}
+
+impl ToJson for Session {
+    fn to_json(&self) -> Json {
+        Json::object()
+            .set("access_token", self.access_token.as_str())
+            .set("refresh_token", self.refresh_token.as_str())
+            .set("token_type", self.token_type.as_str())
+            .set("expires_in", self.expires_in)
+            .set("expires_at", self.expires_at)
+            .set("user", self.user.raw.clone())
     }
 }
 
@@ -187,13 +398,81 @@ impl Auth {
         User::from_json(&json)
     }
 
-    /// Ends the session that the access token belongs to.
+    /// Ends every session of the user that the access token belongs to.
     pub fn sign_out(&self, access_token: &str) -> Result<()> {
+        self.sign_out_with_scope(access_token, SignOutScope::Global)
+    }
+
+    pub fn sign_out_with_scope(&self, access_token: &str, scope: SignOutScope) -> Result<()> {
+        let path = format!("/auth/v1/logout?scope={}", scope.as_str());
         let request = self
             .client
-            .request_as(Method::Post, "/auth/v1/logout", access_token);
+            .request_as(Method::Post, path.as_str(), access_token);
         self.client.execute(request)?.error_for_status()?;
         Ok(())
+    }
+
+    /// Signs in as a new anonymous user, who can later add an email or link
+    /// an identity to keep their data. The project must allow anonymous
+    /// sign-ins. `data` goes into `user_metadata`.
+    pub fn sign_in_anonymously(&self, data: Json, captcha_token: Option<&str>) -> Result<Session> {
+        let mut body = Json::object().set("data", data);
+        if let Some(captcha_token) = captcha_token {
+            body = body.set(
+                "gotrue_meta_security",
+                Json::object().set("captcha_token", captcha_token),
+            );
+        }
+        let json = self.post("/auth/v1/signup", &body)?;
+        Session::from_json(&json)
+    }
+
+    /// The URL to send a signed-in user to, to link an OAuth identity to
+    /// their account. The project must allow manual linking.
+    pub fn link_identity(
+        &self,
+        access_token: &str,
+        provider: &str,
+        redirect_to: Option<&str>,
+        scopes: Option<&str>,
+    ) -> Result<String> {
+        let mut pairs = vec![
+            ("provider".to_string(), provider.to_string()),
+            ("skip_http_redirect".to_string(), "true".to_string()),
+        ];
+        if let Some(redirect_to) = redirect_to {
+            pairs.push(("redirect_to".to_string(), redirect_to.to_string()));
+        }
+        if let Some(scopes) = scopes {
+            pairs.push(("scopes".to_string(), scopes.to_string()));
+        }
+        let path = format!(
+            "/auth/v1/user/identities/authorize?{}",
+            query_string(&pairs)
+        );
+        let request = self
+            .client
+            .request_as(Method::Get, path.as_str(), access_token);
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
+        json.field("url")
+    }
+
+    /// Removes an identity from the signed-in user. A user must keep at
+    /// least one.
+    pub fn unlink_identity(&self, access_token: &str, identity_id: &str) -> Result<()> {
+        let path = format!("/auth/v1/user/identities/{}", encode_component(identity_id));
+        let request = self
+            .client
+            .request_as(Method::Delete, path.as_str(), access_token);
+        self.client.execute(request)?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Multi-factor authentication.
+    pub fn mfa(&self) -> Mfa {
+        Mfa {
+            client: self.client.clone(),
+        }
     }
 
     /// Emails the user a link to reset their password.
@@ -286,6 +565,139 @@ impl Auth {
     }
 }
 
+/// Multi-factor authentication with TOTP apps. Every call acts as the
+/// signed-in user whose access token it gets.
+#[derive(Debug, Clone)]
+pub struct Mfa {
+    client: Client,
+}
+
+impl Mfa {
+    fn call(&self, method: Method, path: &str, token: &str, body: Option<&Json>) -> Result<Json> {
+        let request = self.client.request_as(method, path, token);
+        let request = match body {
+            Some(body) => request.json(body),
+            None => request,
+        };
+        let response = self.client.execute(request)?.error_for_status()?;
+        if response.body.is_empty() {
+            Ok(Json::Null)
+        } else {
+            response.json()
+        }
+    }
+
+    fn factor_path(factor_id: &str, action: &str) -> String {
+        format!("/auth/v1/factors/{}{}", encode_component(factor_id), action)
+    }
+
+    /// Adds an unverified TOTP factor. It counts once [`Mfa::verify`]
+    /// accepts a code from it.
+    pub fn enroll_totp(
+        &self,
+        access_token: &str,
+        friendly_name: Option<&str>,
+        issuer: Option<&str>,
+    ) -> Result<TotpEnrollment> {
+        let mut body = Json::object().set("factor_type", "totp");
+        if let Some(name) = friendly_name {
+            body = body.set("friendly_name", name);
+        }
+        if let Some(issuer) = issuer {
+            body = body.set("issuer", issuer);
+        }
+        let json = self.call(Method::Post, "/auth/v1/factors", access_token, Some(&body))?;
+        let totp = match json.get("totp") {
+            Some(totp) => totp.clone(),
+            None => return Err(Error::Json("the enrollment has no \"totp\"".to_string())),
+        };
+        Ok(TotpEnrollment {
+            id: json.field("id")?,
+            qr_code: totp.field("qr_code")?,
+            secret: totp.field("secret")?,
+            uri: totp.field("uri")?,
+        })
+    }
+
+    /// Starts a check of a factor. Returns the challenge's id.
+    pub fn challenge(&self, access_token: &str, factor_id: &str) -> Result<String> {
+        let path = Mfa::factor_path(factor_id, "/challenge");
+        let json = self.call(
+            Method::Post,
+            path.as_str(),
+            access_token,
+            Some(&Json::object()),
+        )?;
+        json.field("id")
+    }
+
+    /// Checks a code against a challenge. On success the session is `aal2`,
+    /// and the returned session replaces the old one.
+    pub fn verify(
+        &self,
+        access_token: &str,
+        factor_id: &str,
+        challenge_id: &str,
+        code: &str,
+    ) -> Result<Session> {
+        let path = Mfa::factor_path(factor_id, "/verify");
+        let body = Json::object()
+            .set("challenge_id", challenge_id)
+            .set("code", code);
+        let json = self.call(Method::Post, path.as_str(), access_token, Some(&body))?;
+        Session::from_json(&json)
+    }
+
+    /// [`Mfa::challenge`] then [`Mfa::verify`].
+    pub fn challenge_and_verify(
+        &self,
+        access_token: &str,
+        factor_id: &str,
+        code: &str,
+    ) -> Result<Session> {
+        let challenge_id = self.challenge(access_token, factor_id)?;
+        self.verify(access_token, factor_id, challenge_id.as_str(), code)
+    }
+
+    /// Removes a factor. Removing a verified one needs an `aal2` session.
+    pub fn unenroll(&self, access_token: &str, factor_id: &str) -> Result<()> {
+        let path = Mfa::factor_path(factor_id, "");
+        self.call(Method::Delete, path.as_str(), access_token, None)?;
+        Ok(())
+    }
+
+    /// The user's factors.
+    pub fn list_factors(&self, access_token: &str) -> Result<Vec<Factor>> {
+        Auth::new(self.client.clone()).user(access_token)?.factors()
+    }
+
+    /// The session's assurance level, and the level the user could reach.
+    pub fn assurance_level(&self, access_token: &str) -> Result<AssuranceLevel> {
+        let claims = jwt_claims(access_token)?;
+        let current = claims
+            .str_field("aal")
+            .unwrap_or_else(|| "aal1".to_string());
+        let mut methods = Vec::new();
+        if let Some(Json::Array(entries)) = claims.get("amr") {
+            for entry in entries.iter() {
+                if let Some(method) = entry.str_field("method") {
+                    methods.push(method);
+                }
+            }
+        }
+        let verified = self
+            .list_factors(access_token)?
+            .iter()
+            .any(|factor| factor.is_verified());
+        let next = if verified { "aal2" } else { "aal1" };
+        Ok(AssuranceLevel {
+            current,
+            next: next.to_string(),
+            methods,
+        })
+    }
+}
+
 /// The admin half of Auth (`/auth/v1/admin`), which needs the service-role key.
 #[derive(Debug, Clone)]
 pub struct AuthAdmin {
@@ -346,6 +758,41 @@ impl AuthAdmin {
 
     pub fn delete_user(&self, id: &str) -> Result<()> {
         self.call(Method::Delete, AuthAdmin::user_path(id).as_str(), None)?;
+        Ok(())
+    }
+
+    /// Marks the user deleted but keeps their row, so it can be restored.
+    pub fn soft_delete_user(&self, id: &str) -> Result<()> {
+        let body = Json::object().set("should_soft_delete", true);
+        self.call(
+            Method::Delete,
+            AuthAdmin::user_path(id).as_str(),
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// Makes an email link without sending it: `kind` is `"signup"`,
+    /// `"invite"`, `"magiclink"`, `"recovery"`, `"email_change_current"` or
+    /// `"email_change_new"`. The answer has `action_link` and the user.
+    pub fn generate_link(&self, kind: &str, email: &str, options: Json) -> Result<Json> {
+        let mut body = Json::object().set("type", kind).set("email", email);
+        if let Json::Object(pairs) = options {
+            for pair in pairs.into_iter() {
+                body = body.set(pair.0.as_str(), pair.1);
+            }
+        }
+        self.call(Method::Post, "/auth/v1/admin/generate_link", Some(&body))
+    }
+
+    /// Removes an MFA factor from any user, as when they lose their device.
+    pub fn delete_factor(&self, user_id: &str, factor_id: &str) -> Result<()> {
+        let path = format!(
+            "{}/factors/{}",
+            AuthAdmin::user_path(user_id),
+            encode_component(factor_id)
+        );
+        self.call(Method::Delete, path.as_str(), None)?;
         Ok(())
     }
 }

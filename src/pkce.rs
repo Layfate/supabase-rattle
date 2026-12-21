@@ -7,8 +7,7 @@
 //! 3. When they come back with `?code=...`, call
 //!    `auth.exchange_code_for_session(code, verifier.as_str())`.
 
-use crate::error::{Error, Result};
-use std::io::Read;
+use crate::error::Result;
 
 const ROUND_CONSTANTS: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -106,26 +105,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     digest
 }
 
-const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
 /// Base64url without `=` padding (RFC 4648, section 5).
 pub fn base64url(data: &[u8]) -> String {
-    let mut out = String::new();
-    for group in data.chunks(3) {
-        let b0 = group[0] as u32;
-        let b1 = if group.len() > 1 { group[1] as u32 } else { 0 };
-        let b2 = if group.len() > 2 { group[2] as u32 } else { 0 };
-        let joined = (b0 << 16) | (b1 << 8) | b2;
-        out.push(BASE64URL[((joined >> 18) & 63) as usize] as char);
-        out.push(BASE64URL[((joined >> 12) & 63) as usize] as char);
-        if group.len() > 1 {
-            out.push(BASE64URL[((joined >> 6) & 63) as usize] as char);
-        }
-        if group.len() > 2 {
-            out.push(BASE64URL[(joined & 63) as usize] as char);
-        }
-    }
-    out
+    crate::base64::encode_url(data)
 }
 
 /// The `S256` code challenge for a verifier: base64url(SHA-256(verifier)).
@@ -137,15 +119,8 @@ pub fn code_challenge(verifier: &str) -> String {
 /// exists on Linux, where Rattle runs; elsewhere this gives an error, and you
 /// can make the verifier yourself (43 to 128 of `A-Z a-z 0-9 - . _ ~`).
 pub fn generate_code_verifier() -> Result<String> {
-    let mut file = match std::fs::File::open("/dev/urandom") {
-        Ok(file) => file,
-        Err(error) => {
-            return Err(Error::Io(format!("can't open /dev/urandom: {}", error)));
-        }
-    };
-    let mut bytes = [0u8; 32];
-    file.read_exact(&mut bytes)?;
-    Ok(base64url(&bytes))
+    let bytes = crate::random::secure_bytes(32)?;
+    Ok(base64url(bytes.as_slice()))
 }
 
 #[cfg(test)]

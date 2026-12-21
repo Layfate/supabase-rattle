@@ -1,6 +1,7 @@
 //! End-to-end tests over real sockets: a small server on 127.0.0.1 answers
 //! with canned responses and hands back each request that it got.
 
+use crate::json::FromJson;
 use crate::{Client, Error, FileOptions, Json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -614,4 +615,523 @@ fn retries_gateway_errors_on_reads() {
     let client = Client::new(url.as_str(), "anon").unwrap();
     let rows = client.from("todos").select("*").execute().unwrap();
     assert_eq!(rows, Json::parse("[1]").unwrap());
+}
+
+/// A JWT with the given claims (unsigned: the client never checks).
+fn fake_jwt(claims: &str) -> String {
+    format!(
+        "eyJhbGciOiJIUzI1NiJ9.{}.c2ln",
+        crate::base64::encode_url(claims.as_bytes())
+    )
+}
+
+fn session_json(token: &str, refresh: &str, expires_at: u64) -> String {
+    format!(
+        "{{\"access_token\":\"{}\",\"refresh_token\":\"{}\",\"token_type\":\"bearer\",\
+         \"expires_in\":3600,\"expires_at\":{},\"user\":{{\"id\":\"u-1\",\"is_anonymous\":true}}}}",
+        token, refresh, expires_at
+    )
+}
+
+#[test]
+fn signs_in_anonymously_and_manages_mfa() {
+    let aal2 = fake_jwt(
+        "{\"sub\":\"u-1\",\"aal\":\"aal2\",\"amr\":[{\"method\":\"password\"},{\"method\":\"totp\"}]}",
+    );
+    let (url, seen) = serve(vec![
+        json_response(
+            "200 OK",
+            session_json("anon-jwt", "r1", 4_000_000_000).as_str(),
+        ),
+        json_response(
+            "200 OK",
+            "{\"id\":\"f-1\",\"type\":\"totp\",\"totp\":{\"qr_code\":\"<svg/>\",\"secret\":\"JBSWY3DPEHPK3PXP\",\"uri\":\"otpauth://totp/x\"}}",
+        ),
+        json_response("200 OK", "{\"id\":\"c-1\",\"expires_at\":1}"),
+        json_response(
+            "200 OK",
+            session_json(aal2.as_str(), "r2", 4_000_000_000).as_str(),
+        ),
+        json_response(
+            "200 OK",
+            "{\"id\":\"u-1\",\"factors\":[{\"id\":\"f-1\",\"factor_type\":\"totp\",\"status\":\"verified\",\"friendly_name\":null}],\
+             \"identities\":[{\"identity_id\":\"i-1\",\"id\":\"x\",\"provider\":\"github\",\"identity_data\":{\"email\":\"a@b.c\"}}]}",
+        ),
+        json_response(
+            "200 OK",
+            "{\"url\":\"https://github.com/login/oauth/authorize?x=1\"}",
+        ),
+        "HTTP/1.1 204 No Content\r\n\r\n".to_string(),
+    ]);
+    let client = Client::new(url.as_str(), "sb_publishable_abc").unwrap();
+    let auth = client.auth();
+
+    let session = auth
+        .sign_in_anonymously(Json::object(), Some("captcha"))
+        .unwrap();
+    assert!(session.is_anonymous());
+    assert_eq!(session.expires_at, 4_000_000_000);
+    let request = seen.recv().unwrap();
+    assert_eq!(request.request_line(), "POST /auth/v1/signup HTTP/1.1");
+    assert!(!request.head.to_ascii_lowercase().contains("authorization"));
+    assert_eq!(
+        Json::parse_bytes(request.body.as_slice()).unwrap(),
+        Json::parse("{\"data\":{},\"gotrue_meta_security\":{\"captcha_token\":\"captcha\"}}")
+            .unwrap()
+    );
+
+    let mfa = auth.mfa();
+    let enrolled = mfa.enroll_totp("anon-jwt", Some("phone"), None).unwrap();
+    assert_eq!(enrolled.secret, "JBSWY3DPEHPK3PXP");
+    assert!(!format!("{:?}", enrolled).contains("JBSWY3DPEHPK3PXP"));
+    let request = seen.recv().unwrap();
+    assert_eq!(request.request_line(), "POST /auth/v1/factors HTTP/1.1");
+    assert!(request.has_header("Authorization: Bearer anon-jwt"));
+
+    let upgraded = mfa
+        .challenge_and_verify("anon-jwt", "f-1", "123456")
+        .unwrap();
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "POST /auth/v1/factors/f-1/challenge HTTP/1.1"
+    );
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        "POST /auth/v1/factors/f-1/verify HTTP/1.1"
+    );
+    assert_eq!(
+        Json::parse_bytes(request.body.as_slice()).unwrap(),
+        Json::parse("{\"challenge_id\":\"c-1\",\"code\":\"123456\"}").unwrap()
+    );
+
+    let level = mfa.assurance_level(upgraded.access_token.as_str()).unwrap();
+    assert_eq!(level.current, "aal2");
+    assert_eq!(level.next, "aal2");
+    assert_eq!(
+        level.methods,
+        vec!["password".to_string(), "totp".to_string()]
+    );
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "GET /auth/v1/user HTTP/1.1"
+    );
+
+    let link = auth
+        .link_identity(
+            upgraded.access_token.as_str(),
+            "github",
+            Some("http://app/cb"),
+            None,
+        )
+        .unwrap();
+    assert!(link.starts_with("https://github.com/"));
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "GET /auth/v1/user/identities/authorize?provider=github&skip_http_redirect=true&redirect_to=http%3A%2F%2Fapp%2Fcb HTTP/1.1"
+    );
+
+    auth.sign_out_with_scope(upgraded.access_token.as_str(), crate::SignOutScope::Others)
+        .unwrap();
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "POST /auth/v1/logout?scope=others HTTP/1.1"
+    );
+}
+
+#[test]
+fn session_manager_refreshes_before_expiry() {
+    let (url, seen) = serve(vec![
+        json_response(
+            "200 OK",
+            session_json("fresh", "r2", 4_000_000_000).as_str(),
+        ),
+        json_response("200 OK", "[]"),
+        json_response(
+            "400 Bad Request",
+            "{\"code\":400,\"error_code\":\"refresh_token_not_found\",\"msg\":\"Invalid Refresh Token\"}",
+        ),
+    ]);
+    let client = Client::new(url.as_str(), "sb_publishable_abc").unwrap();
+    let store = std::sync::Arc::new(crate::MemoryStore::new());
+    let manager = crate::SessionManager::new(client, store.clone()).unwrap();
+    let stale =
+        crate::Session::from_json(&Json::parse(session_json("stale", "r1", 10).as_str()).unwrap())
+            .unwrap();
+    manager.set_session(stale).unwrap();
+
+    // The token expired long ago, so asking for a client refreshes first.
+    manager
+        .client()
+        .unwrap()
+        .from("todos")
+        .select("*")
+        .execute()
+        .unwrap();
+    let refresh = seen.recv().unwrap();
+    assert_eq!(
+        refresh.request_line(),
+        "POST /auth/v1/token?grant_type=refresh_token HTTP/1.1"
+    );
+    assert!(String::from_utf8_lossy(&refresh.body).contains("\"r1\""));
+    assert!(
+        seen.recv()
+            .unwrap()
+            .has_header("Authorization: Bearer fresh")
+    );
+    assert_eq!(store.load_token(), Some("fresh".to_string()));
+
+    // A dead refresh token signs the user out.
+    let error = manager.refresh().unwrap_err();
+    assert_eq!(error.code(), Some("refresh_token_not_found"));
+    assert_eq!(manager.phase(), crate::session::Phase::SignedOut);
+    assert_eq!(store.load_token(), None);
+}
+
+trait LoadToken {
+    fn load_token(&self) -> Option<String>;
+}
+
+impl LoadToken for crate::MemoryStore {
+    fn load_token(&self) -> Option<String> {
+        use crate::SessionStore;
+        self.load().unwrap().map(|session| session.access_token)
+    }
+}
+
+/// A mock Realtime server on one WebSocket connection per entry in
+/// `sessions`. Each session answers joins and heartbeats, sends its scripted
+/// messages after the first join, and closes the socket if `drop_after` says.
+struct MockRealtime {
+    url: String,
+    received: mpsc::Receiver<Json>,
+}
+
+fn ws_server_accept(stream: &mut std::net::TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 1024];
+    while find(raw.as_slice(), b"\r\n\r\n").is_none() {
+        let count = stream.read(&mut buffer).unwrap();
+        raw.extend_from_slice(&buffer[..count]);
+    }
+    let head = String::from_utf8_lossy(raw.as_slice()).to_string();
+    let key = head
+        .lines()
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("sec-websocket-key:") {
+                Some(line[18..].trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let reply = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        crate::websocket::accept_key(key.as_str())
+    );
+    stream.write_all(reply.as_bytes()).unwrap();
+    head
+}
+
+fn ws_server_send(stream: &mut std::net::TcpStream, text: &str) {
+    let frame =
+        crate::websocket::encode_frame(crate::websocket::Opcode::Text, text.as_bytes(), None);
+    stream.write_all(frame.as_slice()).unwrap();
+}
+
+fn ws_server_read(stream: &mut std::net::TcpStream, raw: &mut Vec<u8>) -> Option<Json> {
+    let mut buffer = [0u8; 4096];
+    loop {
+        if let Some((frame, used)) = crate::websocket::parse_frame(raw.as_slice(), 1 << 20).unwrap()
+        {
+            raw.drain(..used);
+            assert!(frame.masked, "client frames must be masked");
+            if frame.opcode != crate::websocket::Opcode::Text {
+                return None;
+            }
+            return Some(Json::parse_bytes(frame.payload.as_slice()).unwrap());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return None,
+            Ok(count) => raw.extend_from_slice(&buffer[..count]),
+        }
+    }
+}
+
+fn mock_realtime(sessions: Vec<(Vec<String>, bool)>) -> MockRealtime {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sender, received) = mpsc::channel();
+    thread::spawn(move || {
+        for (script, drop_after) in sessions {
+            let (mut stream, _) = listener.accept().unwrap();
+            let head = ws_server_accept(&mut stream);
+            assert!(head.starts_with(
+                "GET /realtime/v1/websocket?apikey=sb_publishable_abc&vsn=1.0.0 HTTP/1.1"
+            ));
+            let mut raw = Vec::new();
+            let mut sent_script = false;
+            while let Some(message) = ws_server_read(&mut stream, &mut raw) {
+                let topic = message.str_field("topic").unwrap_or_default();
+                let event = message.str_field("event").unwrap_or_default();
+                let reference = message.str_field("ref").unwrap_or_default();
+                sender.send(message.clone()).unwrap();
+                if event == "phx_join" || event == "heartbeat" {
+                    let reply = Json::object()
+                        .set("topic", topic.as_str())
+                        .set("event", "phx_reply")
+                        .set("ref", reference.as_str())
+                        .set(
+                            "payload",
+                            Json::object()
+                                .set("status", "ok")
+                                .set("response", Json::object()),
+                        );
+                    ws_server_send(&mut stream, reply.to_json_string().as_str());
+                }
+                if event == "phx_join" && !sent_script {
+                    sent_script = true;
+                    for line in script.iter() {
+                        ws_server_send(&mut stream, line.as_str());
+                    }
+                    if drop_after {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    MockRealtime {
+        url: format!("http://127.0.0.1:{}", port),
+        received,
+    }
+}
+
+#[test]
+fn realtime_joins_receives_and_reconnects() {
+    use crate::{ChannelConfig, PostgresChanges, RealtimeEvent, RealtimeOptions};
+    use std::time::Duration;
+    let first = vec![
+        "{\"topic\":\"realtime:room\",\"event\":\"presence_state\",\"payload\":{\"ana\":{\"metas\":[{\"phx_ref\":\"p1\"}]}},\"ref\":null}".to_string(),
+        "{\"topic\":\"realtime:room\",\"event\":\"broadcast\",\"payload\":{\"type\":\"broadcast\",\"event\":\"cursor\",\"payload\":{\"x\":1}},\"ref\":null}".to_string(),
+        "{\"topic\":\"realtime:room\",\"event\":\"postgres_changes\",\"payload\":{\"ids\":[1],\"data\":{\"type\":\"INSERT\",\"schema\":\"public\",\"table\":\"todos\",\"commit_timestamp\":\"t\",\"record\":{\"id\":7},\"columns\":[],\"errors\":null}},\"ref\":null}".to_string(),
+    ];
+    let mock = mock_realtime(vec![(first, true), (Vec::new(), false)]);
+    let client = Client::new(mock.url.as_str(), "sb_publishable_abc").unwrap();
+    let options = RealtimeOptions {
+        heartbeat_interval: Duration::from_millis(300),
+        reply_timeout: Duration::from_secs(5),
+        reconnect_delays: vec![Duration::from_millis(50)],
+    };
+    let mut realtime = client.realtime().connect_with(options).unwrap();
+    realtime
+        .join(
+            "room",
+            ChannelConfig::default()
+                .presence_key("ana")
+                .postgres_changes(PostgresChanges::all("public", Some("todos"))),
+        )
+        .unwrap();
+    let join = mock.received.recv().unwrap();
+    assert_eq!(join.str_field("event").as_deref(), Some("phx_join"));
+    assert_eq!(join.str_field("topic").as_deref(), Some("realtime:room"));
+    // A publishable key isn't a JWT, so no access_token goes with the join.
+    assert!(join.get("payload").unwrap().get("access_token").is_none());
+
+    let wait = Some(Duration::from_secs(5));
+    let mut seen = Vec::new();
+    while seen.len() < 7 {
+        match realtime.next_event(wait).unwrap() {
+            Some(event) => seen.push(event),
+            None => panic!("no event; got {:?}", seen),
+        }
+        if matches!(seen.last(), Some(RealtimeEvent::Subscribed { .. })) && seen.len() > 1 {
+            break;
+        }
+    }
+    assert!(matches!(&seen[0], RealtimeEvent::Subscribed { topic } if topic == "room"));
+    assert!(matches!(&seen[1], RealtimeEvent::PresenceSync { .. }));
+    assert!(
+        matches!(&seen[2], RealtimeEvent::Broadcast { event, payload, .. }
+        if event == "cursor" && payload.get("x") == Some(&Json::from(1i64)))
+    );
+    assert!(
+        matches!(&seen[3], RealtimeEvent::PostgresChange { change, .. }
+        if change.event_type == "INSERT" && change.record.get("id") == Some(&Json::from(7i64)))
+    );
+    assert!(
+        matches!(&seen[4], RealtimeEvent::Disconnected { .. }),
+        "{:?}",
+        seen
+    );
+    assert!(matches!(&seen[5], RealtimeEvent::Reconnected), "{:?}", seen);
+    assert!(
+        matches!(&seen[6], RealtimeEvent::Subscribed { .. }),
+        "{:?}",
+        seen
+    );
+    // The presence state came through, and the rejoin used a new ref.
+    let rejoin = mock.received.recv().unwrap();
+    assert_eq!(rejoin.str_field("event").as_deref(), Some("phx_join"));
+    assert_ne!(rejoin.str_field("ref"), join.str_field("ref"));
+
+    realtime
+        .broadcast("room", "hello", Json::object().set("n", 1))
+        .unwrap();
+    let sent = mock.received.recv().unwrap();
+    assert_eq!(sent.str_field("event").as_deref(), Some("broadcast"));
+    assert_eq!(
+        sent.get("payload").unwrap().to_json_string(),
+        "{\"type\":\"broadcast\",\"event\":\"hello\",\"payload\":{\"n\":1}}"
+    );
+
+    // Idle long enough, and the connection sends a heartbeat.
+    assert_eq!(
+        realtime
+            .next_event(Some(Duration::from_millis(700)))
+            .unwrap(),
+        None
+    );
+    let heartbeat = mock.received.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(heartbeat.str_field("topic").as_deref(), Some("phoenix"));
+    assert_eq!(heartbeat.str_field("event").as_deref(), Some("heartbeat"));
+    assert!(realtime.is_connected());
+    realtime.close().unwrap();
+}
+
+#[test]
+fn uploads_resumably_and_recovers_from_a_failed_chunk() {
+    let six = crate::storage::RESUMABLE_CHUNK_BYTES as u64;
+    let total = six + 10;
+    let (url, seen) = serve(vec![
+        "HTTP/1.1 201 Created\r\nLocation: http://kong:8000/storage/v1/upload/resumable/abc\r\nTus-Resumable: 1.0.0\r\nContent-Length: 0\r\n\r\n".to_string(),
+        format!("HTTP/1.1 204 No Content\r\nUpload-Offset: {}\r\n\r\n", six),
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_string(),
+        format!("HTTP/1.1 200 OK\r\nUpload-Offset: {}\r\nUpload-Length: {}\r\nContent-Length: 0\r\n\r\n", six, total),
+        format!("HTTP/1.1 204 No Content\r\nUpload-Offset: {}\r\n\r\n", total),
+    ]);
+    let client = Client::new(url.as_str(), "sb_secret_abc").unwrap();
+    let files = client.storage().from("videos");
+    let data: Vec<u8> = (0..total).map(|index| (index % 256) as u8).collect();
+    let mut reader = std::io::Cursor::new(data.clone());
+    let options = FileOptions::new("video/mp4")
+        .upsert(true)
+        .metadata(Json::object().set("owner", "ana"));
+    let mut upload = files
+        .start_resumable("clips/a.mp4", total, &options)
+        .unwrap();
+    assert_eq!(upload.url, "/storage/v1/upload/resumable/abc");
+    let mut progress = Vec::new();
+    let mut record = |sent: u64, _total: u64| progress.push(sent);
+    files
+        .upload_chunks(&mut upload, &mut reader, Some(&mut record))
+        .unwrap();
+    assert!(upload.is_complete());
+    assert_eq!(progress, vec![six, total]);
+
+    let create = seen.recv().unwrap();
+    assert_eq!(
+        create.request_line(),
+        "POST /storage/v1/upload/resumable HTTP/1.1"
+    );
+    assert!(create.has_header("Tus-Resumable: 1.0.0"));
+    assert!(create.has_header(format!("Upload-Length: {}", total).as_str()));
+    assert!(create.has_header("x-upsert: true"));
+    let metadata = format!(
+        "Upload-Metadata: bucketName {},objectName {},contentType {},metadata {}",
+        crate::base64::encode(b"videos"),
+        crate::base64::encode(b"clips/a.mp4"),
+        crate::base64::encode(b"video/mp4"),
+        crate::base64::encode(b"{\"owner\":\"ana\"}")
+    );
+    assert!(create.has_header(metadata.as_str()), "{}", create.head);
+
+    let first = seen.recv().unwrap();
+    assert_eq!(
+        first.request_line(),
+        "PATCH /storage/v1/upload/resumable/abc HTTP/1.1"
+    );
+    assert!(first.has_header("Upload-Offset: 0"));
+    assert!(first.has_header("Content-Type: application/offset+octet-stream"));
+    assert_eq!(first.body.len() as u64, six);
+    let failed = seen.recv().unwrap();
+    assert!(failed.has_header(format!("Upload-Offset: {}", six).as_str()));
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "HEAD /storage/v1/upload/resumable/abc HTTP/1.1"
+    );
+    let last = seen.recv().unwrap();
+    assert_eq!(last.body, data[six as usize..].to_vec());
+}
+
+#[test]
+fn invokes_functions_with_options_and_transforms_images() {
+    use crate::functions::{FunctionRegion, InvokeOptions};
+    let (url, seen) = serve(vec![
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 3\r\n\r\n\x00\x01\x02".to_string(),
+        "HTTP/1.1 502 Bad Gateway\r\nx-relay-error: true\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+        "HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\nContent-Length: 4\r\n\r\nRIFF".to_string(),
+        json_response("200 OK", "{\"signedURL\":\"/object/sign/img/a.png?token=t\"}"),
+    ]);
+    let client = Client::new(url.as_str(), "sb_publishable_abc").unwrap();
+    let options = InvokeOptions::default()
+        .bytes(vec![9, 8, 7], "application/octet-stream")
+        .header("x-custom", "yes")
+        .region(FunctionRegion::EuWest2)
+        .timeout_seconds(5);
+    let reply = client
+        .functions()
+        .invoke_with_options("resize", &options)
+        .unwrap();
+    assert_eq!(reply.body, vec![0, 1, 2]);
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        "POST /functions/v1/resize?forceFunctionRegion=eu-west-2 HTTP/1.1"
+    );
+    assert!(request.has_header("x-region: eu-west-2"));
+    assert!(request.has_header("x-custom: yes"));
+    assert_eq!(request.body, vec![9, 8, 7]);
+
+    let relay = client
+        .functions()
+        .invoke_with_options(
+            "resize",
+            &InvokeOptions::default().method(crate::http::Method::Post),
+        )
+        .unwrap_err();
+    assert_eq!(relay.code(), Some("relay_error"));
+    seen.recv().unwrap();
+
+    let transform = crate::TransformOptions::new()
+        .width(100)
+        .height(80)
+        .resize("contain")
+        .quality(70);
+    let images = client.storage().from("img");
+    assert_eq!(
+        images.download_with("a.png", &transform).unwrap(),
+        b"RIFF".to_vec()
+    );
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "GET /storage/v1/render/image/authenticated/img/a.png?width=100&height=80&resize=contain&quality=70 HTTP/1.1"
+    );
+    assert_eq!(
+        images.public_url_with("a.png", &transform),
+        format!(
+            "{}/storage/v1/render/image/public/img/a.png?width=100&height=80&resize=contain&quality=70",
+            url
+        )
+    );
+    let signed = images
+        .create_signed_url_with("a.png", 60, Some(&transform), Some("pic.png"))
+        .unwrap();
+    assert!(signed.ends_with("/storage/v1/object/sign/img/a.png?token=t&download=pic.png"));
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        Json::parse_bytes(request.body.as_slice()).unwrap(),
+        Json::parse("{\"expiresIn\":60,\"transform\":{\"width\":100,\"height\":80,\"resize\":\"contain\",\"quality\":70}}").unwrap()
+    );
 }

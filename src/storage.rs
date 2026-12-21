@@ -10,7 +10,7 @@ use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::http::Method;
 use crate::json::{FromJson, Json};
-use crate::url::{encode_component, encode_path};
+use crate::url::{encode_component, encode_path, query_string};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bucket {
@@ -67,6 +67,8 @@ pub struct FileOptions {
     pub upsert: bool,
     /// The `Cache-Control` max-age, in seconds, as `"3600"`.
     pub cache_control: Option<String>,
+    /// Your own data about the file, kept in its `user_metadata`.
+    pub metadata: Option<Json>,
 }
 
 impl FileOptions {
@@ -75,7 +77,13 @@ impl FileOptions {
             content_type: content_type.to_string(),
             upsert: false,
             cache_control: None,
+            metadata: None,
         }
+    }
+
+    pub fn metadata(mut self, metadata: Json) -> FileOptions {
+        self.metadata = Some(metadata);
+        self
     }
 
     pub fn upsert(mut self, upsert: bool) -> FileOptions {
@@ -238,6 +246,121 @@ pub struct SignedUpload {
     pub path: String,
 }
 
+/// How to resize or re-encode an image on the way out. Needs image
+/// transformations, which hosted Supabase offers on paid plans.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TransformOptions {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// `"cover"` (the default), `"contain"` or `"fill"`.
+    pub resize: Option<String>,
+    /// 20 to 100.
+    pub quality: Option<u32>,
+    /// `"origin"` keeps the file's format; by default Storage may pick WebP.
+    pub format: Option<String>,
+}
+
+impl TransformOptions {
+    pub fn new() -> TransformOptions {
+        TransformOptions::default()
+    }
+
+    pub fn width(mut self, width: u32) -> TransformOptions {
+        self.width = Some(width);
+        self
+    }
+
+    pub fn height(mut self, height: u32) -> TransformOptions {
+        self.height = Some(height);
+        self
+    }
+
+    pub fn resize(mut self, mode: &str) -> TransformOptions {
+        self.resize = Some(mode.to_string());
+        self
+    }
+
+    pub fn quality(mut self, quality: u32) -> TransformOptions {
+        self.quality = Some(quality);
+        self
+    }
+
+    pub fn format(mut self, format: &str) -> TransformOptions {
+        self.format = Some(format.to_string());
+        self
+    }
+
+    fn pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        if let Some(width) = self.width {
+            pairs.push(("width".to_string(), width.to_string()));
+        }
+        if let Some(height) = self.height {
+            pairs.push(("height".to_string(), height.to_string()));
+        }
+        if let Some(resize) = &self.resize {
+            pairs.push(("resize".to_string(), resize.clone()));
+        }
+        if let Some(quality) = self.quality {
+            pairs.push(("quality".to_string(), quality.to_string()));
+        }
+        if let Some(format) = &self.format {
+            pairs.push(("format".to_string(), format.clone()));
+        }
+        pairs
+    }
+
+    fn to_json(&self) -> Json {
+        let mut json = Json::object();
+        for pair in self.pairs().into_iter() {
+            json = match pair.0.as_str() {
+                "width" | "height" | "quality" => {
+                    json.set(pair.0.as_str(), Json::Number(pair.1.clone()))
+                }
+                _ => json.set(pair.0.as_str(), pair.1.as_str()),
+            };
+        }
+        json
+    }
+}
+
+/// The chunk size of resumable uploads. Supabase requires exactly 6 MiB
+/// for every chunk but the last.
+pub const RESUMABLE_CHUNK_BYTES: usize = 6 * 1024 * 1024;
+
+/// A resumable (TUS) upload in progress. Keep `url` to resume it later,
+/// even from another process, within 24 hours.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumableUpload {
+    /// The upload's path on the project, as `/storage/v1/upload/resumable/...`.
+    pub url: String,
+    /// Bytes the server has.
+    pub offset: u64,
+    pub total: u64,
+    /// The file's key, as `"bucket/path"`.
+    pub key: String,
+}
+
+impl ResumableUpload {
+    pub fn is_complete(&self) -> bool {
+        self.offset >= self.total
+    }
+}
+
+/// Reads until `buffer` is full or the reader ends.
+fn fill(reader: &mut dyn std::io::Read, buffer: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(Error::from(error)),
+        }
+    }
+    Ok(filled)
+}
+
 #[derive(Debug, Clone)]
 pub struct BucketApi {
     client: Client,
@@ -267,6 +390,10 @@ impl BucketApi {
         request.set_header("x-upsert", if options.upsert { "true" } else { "false" });
         if let Some(seconds) = &options.cache_control {
             request.set_header("Cache-Control", format!("max-age={}", seconds).as_str());
+        }
+        if let Some(metadata) = &options.metadata {
+            let encoded = crate::base64::encode(metadata.to_json_string().as_bytes());
+            request.set_header("x-metadata", encoded.as_str());
         }
         let json = self.client.execute(request)?.error_for_status()?.json()?;
         // The answer is {"Key": "bucket/path"}.
@@ -530,6 +657,253 @@ impl BucketApi {
         Ok(json
             .str_field("Key")
             .unwrap_or_else(|| format!("{}/{}", self.bucket, path)))
+    }
+
+    /// The URL of an image in a public bucket, transformed. No request.
+    pub fn public_url_with(&self, path: &str, transform: &TransformOptions) -> String {
+        let base = format!(
+            "{}/storage/v1/render/image/public/{}/{}",
+            self.client.url(),
+            encode_component(self.bucket.as_str()),
+            encode_path(path.trim_start_matches('/'))
+        );
+        let pairs = transform.pairs();
+        if pairs.is_empty() {
+            base
+        } else {
+            format!("{}?{}", base, query_string(&pairs))
+        }
+    }
+
+    /// Downloads an image, transformed.
+    pub fn download_with(&self, path: &str, transform: &TransformOptions) -> Result<Vec<u8>> {
+        let mut target = format!(
+            "/storage/v1/render/image/authenticated/{}/{}",
+            encode_component(self.bucket.as_str()),
+            encode_path(path.trim_start_matches('/'))
+        );
+        let pairs = transform.pairs();
+        if !pairs.is_empty() {
+            target = format!("{}?{}", target, query_string(&pairs));
+        }
+        let request = self
+            .client
+            .request(Method::Get, target.as_str())
+            .header("Accept", "*/*");
+        Ok(self.client.execute(request)?.error_for_status()?.body)
+    }
+
+    /// Like [`BucketApi::create_signed_url`], with an image transform, and
+    /// `download` to make browsers save the file (as that name, if given).
+    pub fn create_signed_url_with(
+        &self,
+        path: &str,
+        expires_in: u64,
+        transform: Option<&TransformOptions>,
+        download: Option<&str>,
+    ) -> Result<String> {
+        let target = format!(
+            "/storage/v1/object/sign/{}/{}",
+            encode_component(self.bucket.as_str()),
+            encode_path(path.trim_start_matches('/'))
+        );
+        let mut body = Json::object().set("expiresIn", expires_in);
+        if let Some(transform) = transform {
+            body = body.set("transform", transform.to_json());
+        }
+        let request = self
+            .client
+            .request(Method::Post, target.as_str())
+            .json(&body);
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
+        let signed = match json.str_field("signedURL") {
+            Some(signed) => format!("{}/storage/v1{}", self.client.url(), signed),
+            None => return Err(Error::Json("the answer has no \"signedURL\"".to_string())),
+        };
+        Ok(match download {
+            Some(name) => format!("{}&download={}", signed, encode_component(name)),
+            None => signed,
+        })
+    }
+
+    fn tus_request(&self, method: Method, path: &str) -> crate::http::Request {
+        self.client
+            .request(method, path)
+            .header("Tus-Resumable", "1.0.0")
+    }
+
+    /// Starts a resumable upload of `total` bytes. Send the bytes with
+    /// [`BucketApi::upload_chunks`].
+    pub fn start_resumable(
+        &self,
+        path: &str,
+        total: u64,
+        options: &FileOptions,
+    ) -> Result<ResumableUpload> {
+        let object = path.trim_start_matches('/');
+        let mut metadata = vec![
+            format!(
+                "bucketName {}",
+                crate::base64::encode(self.bucket.as_bytes())
+            ),
+            format!("objectName {}", crate::base64::encode(object.as_bytes())),
+            format!(
+                "contentType {}",
+                crate::base64::encode(options.content_type.as_bytes())
+            ),
+        ];
+        if let Some(seconds) = &options.cache_control {
+            metadata.push(format!(
+                "cacheControl {}",
+                crate::base64::encode(seconds.as_bytes())
+            ));
+        }
+        if let Some(extra) = &options.metadata {
+            metadata.push(format!(
+                "metadata {}",
+                crate::base64::encode(extra.to_json_string().as_bytes())
+            ));
+        }
+        let mut request = self.tus_request(Method::Post, "/storage/v1/upload/resumable");
+        request.set_header("Upload-Length", total.to_string().as_str());
+        request.set_header("Upload-Metadata", metadata.join(",").as_str());
+        request.set_header("x-upsert", if options.upsert { "true" } else { "false" });
+        let response = self.client.execute(request)?.error_for_status()?;
+        let location = match response.header("Location") {
+            Some(location) => location.to_string(),
+            None => {
+                return Err(Error::Protocol(
+                    "the resumable upload has no Location".to_string(),
+                ));
+            }
+        };
+        Ok(ResumableUpload {
+            url: self.rebase(location.as_str())?,
+            offset: 0,
+            total,
+            key: format!("{}/{}", self.bucket, object),
+        })
+    }
+
+    /// The path of an upload URL on this client's project. The server may
+    /// name itself by an internal host, so only the path is kept.
+    fn rebase(&self, location: &str) -> Result<String> {
+        let target = if location.starts_with("http://") || location.starts_with("https://") {
+            crate::url::Url::parse(location)?.target
+        } else {
+            location.to_string()
+        };
+        if target.starts_with("/storage/v1/") {
+            Ok(target)
+        } else if target.starts_with("/upload/resumable") {
+            Ok(format!("/storage/v1{}", target))
+        } else {
+            Err(Error::Protocol(format!(
+                "unexpected resumable upload location {}",
+                location
+            )))
+        }
+    }
+
+    /// Asks the server how many bytes of an upload it has, as after a crash.
+    pub fn resumable_offset(&self, upload: &mut ResumableUpload) -> Result<u64> {
+        let request = self.tus_request(Method::Head, upload.url.as_str());
+        let response = self.client.execute(request)?.error_for_status()?;
+        let offset = match response
+            .header("Upload-Offset")
+            .map(|value| value.trim().parse::<u64>())
+        {
+            Some(Ok(offset)) => offset,
+            _ => {
+                return Err(Error::Protocol(
+                    "no Upload-Offset in the answer".to_string(),
+                ));
+            }
+        };
+        upload.offset = offset;
+        Ok(offset)
+    }
+
+    /// Sends the rest of an upload from `reader`, which must be positioned
+    /// at `upload.offset`, in 6 MiB chunks, so the file never has to fit in
+    /// memory. A failed chunk is retried from the server's offset, up to
+    /// three times. `progress` hears `(sent, total)` after each chunk.
+    pub fn upload_chunks(
+        &self,
+        upload: &mut ResumableUpload,
+        reader: &mut dyn std::io::Read,
+        mut progress: Option<&mut dyn FnMut(u64, u64)>,
+    ) -> Result<()> {
+        let mut buffer = vec![0u8; RESUMABLE_CHUNK_BYTES];
+        // Bytes read from `reader` but not yet accepted by the server.
+        let mut pending: Vec<u8> = Vec::new();
+        let mut failures = 0;
+        while upload.offset < upload.total {
+            if pending.is_empty() {
+                let count = fill(reader, buffer.as_mut_slice())?;
+                if count == 0 {
+                    return Err(Error::InvalidInput(format!(
+                        "the reader ended at {} of {} bytes",
+                        upload.offset, upload.total
+                    )));
+                }
+                pending.extend_from_slice(&buffer[..count]);
+            }
+            let mut request = self
+                .tus_request(Method::Patch, upload.url.as_str())
+                .bytes(pending.clone(), "application/offset+octet-stream");
+            request.set_header("Upload-Offset", upload.offset.to_string().as_str());
+            let sent = self
+                .client
+                .execute(request)
+                .and_then(|response| response.error_for_status());
+            match sent {
+                Ok(response) => {
+                    let next = match response
+                        .header("Upload-Offset")
+                        .map(|value| value.trim().parse::<u64>())
+                    {
+                        Some(Ok(next)) => next,
+                        _ => upload.offset.saturating_add(pending.len() as u64),
+                    };
+                    let accepted = next.saturating_sub(upload.offset) as usize;
+                    pending.drain(..accepted.min(pending.len()));
+                    upload.offset = next;
+                    failures = 0;
+                    if let Some(callback) = progress.as_mut() {
+                        callback(upload.offset, upload.total);
+                    }
+                }
+                Err(error) => {
+                    failures += 1;
+                    if failures > 3
+                        || !matches!(error, Error::Io(_) | Error::Timeout) && !error.is_retryable()
+                    {
+                        return Err(error);
+                    }
+                    // Learn how much arrived, and send the rest of the chunk.
+                    let before = upload.offset;
+                    let after = self.resumable_offset(upload)?;
+                    let accepted = after.saturating_sub(before) as usize;
+                    pending.drain(..accepted.min(pending.len()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Uploads `total` bytes from `reader` resumably, and returns the key.
+    /// For files over 6 MiB this is the sturdier choice.
+    pub fn upload_resumable(
+        &self,
+        path: &str,
+        reader: &mut dyn std::io::Read,
+        total: u64,
+        options: &FileOptions,
+    ) -> Result<String> {
+        let mut upload = self.start_resumable(path, total, options)?;
+        self.upload_chunks(&mut upload, reader, None)?;
+        Ok(upload.key)
     }
 
     /// The URL of a file in a public bucket. It makes no request.

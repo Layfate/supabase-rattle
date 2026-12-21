@@ -107,13 +107,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Ok(address) = listener.local_addr() {
-        if !address.ip().is_loopback() {
-            eprintln!(
-                "tls-bridge: warning: {} isn't a loopback address, so other machines can use this bridge",
-                address
-            );
-        }
+    if let Ok(address) = listener.local_addr()
+        && !address.ip().is_loopback()
+    {
+        eprintln!(
+            "tls-bridge: warning: {} isn't a loopback address, so other machines can use this bridge",
+            address
+        );
     }
     eprintln!(
         "tls-bridge: http://{} -> https://{}:{}",
@@ -134,10 +134,10 @@ fn main() -> ExitCode {
         let port = settings.port;
         let quiet = settings.quiet;
         thread::spawn(move || {
-            if let Err(error) = bridge(local, config, host.as_str(), port) {
-                if !quiet {
-                    eprintln!("tls-bridge: connection ended: {}", error);
-                }
+            if let Err(error) = bridge(local, config, host.as_str(), port)
+                && !quiet
+            {
+                eprintln!("tls-bridge: connection ended: {}", error);
             }
         });
     }
