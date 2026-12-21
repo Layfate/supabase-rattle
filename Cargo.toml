@@ -2,9 +2,9 @@
 # without Rattle (e.g. Windows). The real build is Bazel: see BUILD.bazel.
 [package]
 name = "supabase-rattle"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
-description = "A Supabase client for Rattle (PostgREST, Auth, Storage) with no dependencies"
+description = "A Supabase client for Rattle: PostgREST, Auth, Storage, Edge Functions, Realtime and the Management API, with no dependencies"
 license = "MIT"
 
 [workspace]

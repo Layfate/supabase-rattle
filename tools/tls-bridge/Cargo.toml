@@ -1,6 +1,6 @@
 [package]
 name = "tls-bridge"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2024"
 description = "A local TLS bridge for supabase-rattle: plain HTTP in on 127.0.0.1, verified TLS out to one host"
 license = "MIT"

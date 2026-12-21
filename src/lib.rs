@@ -3,21 +3,34 @@
 //! ```ignore
 //! use supabase::{Client, Json};
 //!
-//! let client = Client::new("http://localhost:54321", "your-anon-key")?;
+//! let client = Client::from_env()?; // SUPABASE_URL, SUPABASE_KEY
 //! let todos = client.from("todos").select("id,title").eq("done", "false").execute()?;
 //! ```
 //!
-//! Everything is written against Rattle's `std` alone: HTTP/1.1, JSON and URL
-//! encoding live in this crate, so there are no dependencies to vendor.
+//! | Service | Entry point |
+//! |---|---|
+//! | Database (PostgREST) | [`Client::from`], [`Client::rpc`], [`Client::table`] |
+//! | Auth | [`Client::auth`], [`SessionManager`] |
+//! | Storage | [`Client::storage`] |
+//! | Edge Functions | [`Client::functions`] |
+//! | Realtime | [`Client::realtime`] |
+//! | Management API | [`ManagementClient`] |
+//! | Type generation | [`codegen`] |
+//!
+//! Everything is written against Rattle's `std` alone: HTTP/1.1, JSON, URL
+//! encoding, WebSockets and the hashes they need live in this crate, so there
+//! are no dependencies to vendor.
 //!
 //! The crate is in the Rust dialect (`.rs` files), so Rattle proves it free of
-//! undefined behavior without contracts. The pure parts (`json`, `url`, and
-//! `http`'s encoder and parser) do no IO, so they are the natural place to add
-//! functional contracts later.
+//! undefined behavior without contracts. The pure parts (`json`, `url`,
+//! `base64`, `sha1`, `http`'s encoder and parsers, `websocket`'s frames and
+//! `session::transition`) do no IO, so they are where functional contracts
+//! go. See `VERIFICATION.md`.
 //!
-//! Rattle's `std` has no TLS, so only `http://` URLs work, which is what a
-//! local stack from `supabase start` serves. `https://` gives
-//! [`Error::TlsNotSupported`].
+//! Rattle's `std` has no TLS. `http://` URLs (a local stack from
+//! `supabase start`) work directly; `https://` ones go through a local TLS
+//! bridge ([`ClientOptions::tls_bridge`], `docs/TLS.md`), and give
+//! [`Error::TlsNotSupported`] without one.
 
 // Rattle's dialect is stricter than rustc about some sugar, so the code keeps
 // a few spellings that clippy would shorten. Rattle erases lint attributes.
