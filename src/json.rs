@@ -269,6 +269,231 @@ impl<T: Into<Json>> From<Option<T>> for Json {
     }
 }
 
+// ---------------------------------------------------------------- typed values
+
+/// Turns a value into JSON. Rattle has no derive macros for this, so you write
+/// the impl for your own types:
+///
+/// ```ignore
+/// impl ToJson for Todo {
+///     fn to_json(&self) -> Json {
+///         Json::object().set("title", self.title.as_str()).set("done", self.done)
+///     }
+/// }
+/// ```
+pub trait ToJson {
+    fn to_json(&self) -> Json;
+}
+
+/// Reads a value from JSON. [`Json::field`] does most of the work:
+///
+/// ```ignore
+/// impl FromJson for Todo {
+///     fn from_json(json: &Json) -> supabase::Result<Todo> {
+///         Ok(Todo { id: json.field("id")?, title: json.field("title")?, done: json.field("done")? })
+///     }
+/// }
+/// ```
+pub trait FromJson: Sized {
+    fn from_json(json: &Json) -> Result<Self>;
+}
+
+impl Json {
+    /// An object's field, read as `T`. A missing field reads as `null`, so an
+    /// `Option<T>` field may be left out.
+    pub fn field<T: FromJson>(&self, key: &str) -> Result<T> {
+        if self.as_object().is_none() {
+            return Err(Error::Json(format!(
+                "expected an object with \"{}\", got {}",
+                key,
+                self.kind()
+            )));
+        }
+        let value = match self.get(key) {
+            Some(value) => T::from_json(value),
+            None => T::from_json(&Json::Null),
+        };
+        match value {
+            Ok(value) => Ok(value),
+            Err(Error::Json(why)) => Err(Error::Json(format!("field \"{}\": {}", key, why))),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// The name of the value's kind, for error messages.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Json::Null => "null",
+            Json::Bool(_) => "a boolean",
+            Json::Number(_) => "a number",
+            Json::String(_) => "a string",
+            Json::Array(_) => "an array",
+            Json::Object(_) => "an object",
+        }
+    }
+}
+
+fn expected(what: &str, got: &Json) -> Error {
+    Error::Json(format!("expected {}, got {}", what, got.kind()))
+}
+
+impl ToJson for Json {
+    fn to_json(&self) -> Json {
+        self.clone()
+    }
+}
+
+impl FromJson for Json {
+    fn from_json(json: &Json) -> Result<Json> {
+        Ok(json.clone())
+    }
+}
+
+impl ToJson for String {
+    fn to_json(&self) -> Json {
+        Json::String(self.clone())
+    }
+}
+
+impl FromJson for String {
+    fn from_json(json: &Json) -> Result<String> {
+        match json.as_str() {
+            Some(text) => Ok(text.to_string()),
+            None => Err(expected("a string", json)),
+        }
+    }
+}
+
+impl ToJson for bool {
+    fn to_json(&self) -> Json {
+        Json::Bool(*self)
+    }
+}
+
+impl FromJson for bool {
+    fn from_json(json: &Json) -> Result<bool> {
+        match json.as_bool() {
+            Some(value) => Ok(value),
+            None => Err(expected("a boolean", json)),
+        }
+    }
+}
+
+impl ToJson for i64 {
+    fn to_json(&self) -> Json {
+        Json::Number(self.to_string())
+    }
+}
+
+impl FromJson for i64 {
+    fn from_json(json: &Json) -> Result<i64> {
+        match json.as_i64() {
+            Some(value) => Ok(value),
+            None => Err(expected("an integer that fits in i64", json)),
+        }
+    }
+}
+
+impl ToJson for i32 {
+    fn to_json(&self) -> Json {
+        Json::Number(self.to_string())
+    }
+}
+
+impl FromJson for i32 {
+    fn from_json(json: &Json) -> Result<i32> {
+        match json {
+            Json::Number(text) => match text.as_str().parse::<i32>() {
+                Ok(value) => Ok(value),
+                Err(_) => Err(expected("an integer that fits in i32", json)),
+            },
+            _ => Err(expected("an integer", json)),
+        }
+    }
+}
+
+impl ToJson for u64 {
+    fn to_json(&self) -> Json {
+        Json::Number(self.to_string())
+    }
+}
+
+impl FromJson for u64 {
+    fn from_json(json: &Json) -> Result<u64> {
+        match json.as_u64() {
+            Some(value) => Ok(value),
+            None => Err(expected("a non-negative integer", json)),
+        }
+    }
+}
+
+impl ToJson for f64 {
+    fn to_json(&self) -> Json {
+        Json::from(*self)
+    }
+}
+
+impl FromJson for f64 {
+    fn from_json(json: &Json) -> Result<f64> {
+        match json.as_f64() {
+            Some(value) => Ok(value),
+            None => Err(expected("a number", json)),
+        }
+    }
+}
+
+impl<T: ToJson> ToJson for Option<T> {
+    fn to_json(&self) -> Json {
+        match self {
+            Some(value) => value.to_json(),
+            None => Json::Null,
+        }
+    }
+}
+
+/// `null` reads as `None`.
+impl<T: FromJson> FromJson for Option<T> {
+    fn from_json(json: &Json) -> Result<Option<T>> {
+        if json.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(T::from_json(json)?))
+        }
+    }
+}
+
+impl<T: ToJson> ToJson for Vec<T> {
+    fn to_json(&self) -> Json {
+        let mut items = Vec::new();
+        for item in self.iter() {
+            items.push(item.to_json());
+        }
+        Json::Array(items)
+    }
+}
+
+impl<T: FromJson> FromJson for Vec<T> {
+    fn from_json(json: &Json) -> Result<Vec<T>> {
+        let items = match json.as_array() {
+            Some(items) => items,
+            None => return Err(expected("an array", json)),
+        };
+        let mut out = Vec::new();
+        let mut index = 0;
+        for item in items.iter() {
+            match T::from_json(item) {
+                Ok(value) => out.push(value),
+                Err(Error::Json(why)) => {
+                    return Err(Error::Json(format!("item {}: {}", index, why)));
+                }
+                Err(other) => return Err(other),
+            }
+            index += 1;
+        }
+        Ok(out)
+    }
+}
+
 // ---------------------------------------------------------------- writing
 
 fn write_value(value: &Json, out: &mut String) {
@@ -582,7 +807,7 @@ fn bytes_to_string(bytes: &[u8]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Json;
+    use super::{FromJson, Json, ToJson};
 
     #[test]
     fn parses_scalars() {
@@ -672,6 +897,61 @@ mod tests {
             row.to_json_string(),
             "{\"title\":\"Buy oat milk\",\"done\":false,\"priority\":2,\"tags\":[\"home\",\"food\"],\"note\":null}"
         );
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Todo {
+        id: i64,
+        title: String,
+        note: Option<String>,
+    }
+
+    impl FromJson for Todo {
+        fn from_json(json: &Json) -> crate::Result<Todo> {
+            Ok(Todo {
+                id: json.field("id")?,
+                title: json.field("title")?,
+                note: json.field("note")?,
+            })
+        }
+    }
+
+    impl ToJson for Todo {
+        fn to_json(&self) -> Json {
+            Json::object()
+                .set("id", self.id)
+                .set("title", self.title.as_str())
+                .set("note", self.note.to_json())
+        }
+    }
+
+    #[test]
+    fn reads_and_writes_typed_rows() {
+        let rows =
+            Json::parse("[{\"id\":1,\"title\":\"a\"},{\"id\":2,\"title\":\"b\",\"note\":\"n\"}]")
+                .unwrap();
+        let todos: Vec<Todo> = Vec::from_json(&rows).unwrap();
+        assert_eq!(todos[1].note.as_deref(), Some("n"));
+        assert_eq!(todos[0].note, None);
+        assert_eq!(
+            todos.to_json().to_json_string(),
+            "[{\"id\":1,\"title\":\"a\",\"note\":null},{\"id\":2,\"title\":\"b\",\"note\":\"n\"}]"
+        );
+    }
+
+    #[test]
+    fn explains_bad_typed_rows() {
+        let rows =
+            Json::parse("[{\"id\":1,\"title\":\"a\"},{\"id\":\"x\",\"title\":\"b\"}]").unwrap();
+        let error = Vec::<Todo>::from_json(&rows).unwrap_err();
+        assert_eq!(
+            error,
+            crate::Error::Json(
+                "item 1: field \"id\": expected an integer that fits in i64, got a string"
+                    .to_string()
+            )
+        );
+        assert!(Todo::from_json(&Json::Null).is_err());
     }
 
     #[test]
