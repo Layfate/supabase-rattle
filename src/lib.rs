@@ -30,6 +30,7 @@
 pub mod auth;
 pub mod base64;
 mod client;
+pub mod codegen;
 mod error;
 pub mod functions;
 pub mod http;
@@ -43,6 +44,7 @@ pub mod sha1;
 pub mod storage;
 mod sync;
 pub mod transport;
+pub mod typed;
 pub mod url;
 pub mod websocket;
 
@@ -73,3 +75,4 @@ pub use storage::{
     SignedUrl, Storage, TransformOptions,
 };
 pub use transport::{CancelToken, HttpTransport, Transport};
+pub use typed::{Table, TypedQuery};

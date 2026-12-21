@@ -22,6 +22,14 @@ path = "examples/todos/src/main.rs"
 name = "ping"
 path = "examples/ping/src/main.rs"
 
+[[example]]
+name = "gen_types"
+path = "examples/gen_types/src/main.rs"
+
+[[example]]
+name = "typed"
+path = "examples/typed/src/main.rs"
+
 [features]
 # Only for the Bazel build: picks Rattle's std signatures (see src/sync.rs).
 # Leave it off with cargo.

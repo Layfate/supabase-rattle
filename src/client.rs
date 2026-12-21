@@ -360,6 +360,11 @@ impl Client {
         QueryBuilder::table(self.clone(), table)
     }
 
+    /// Starts a typed query on `T`'s table. See [`crate::typed`].
+    pub fn table<T: crate::typed::Table>(&self) -> crate::typed::TypedQuery<T> {
+        crate::typed::TypedQuery::new(self)
+    }
+
     /// Calls a Postgres function. The result can still be filtered and
     /// ordered before `execute`.
     pub fn rpc(&self, function: &str, params: Json) -> QueryBuilder {
