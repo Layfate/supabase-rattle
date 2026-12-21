@@ -19,8 +19,9 @@ pub enum Error {
     Protocol(String),
     /// A body wasn't valid JSON, or didn't have the expected shape.
     Json(String),
-    /// Supabase answered with a status outside 200..=299.
-    Api(ApiError),
+    /// Supabase answered with a status outside 200..=299. Boxed, so that
+    /// `Result` stays small on the success path.
+    Api(Box<ApiError>),
     /// A problem in the Realtime connection, such as a refused join.
     Realtime(String),
     /// The arguments can't make a valid request, such as an empty path.
@@ -184,7 +185,7 @@ mod tests {
         );
         assert_eq!(error.hint, None);
         assert_eq!(
-            Error::Api(error).to_string(),
+            Error::Api(Box::new(error)).to_string(),
             "Supabase returned 409 (23505): duplicate key value violates unique constraint; details: Key (id)=(1) already exists."
         );
     }
@@ -209,6 +210,6 @@ mod tests {
 
         let plain = ApiError::from_body(502, "Bad Gateway", b"");
         assert_eq!(plain.message, "Bad Gateway");
-        assert!(Error::Api(plain).is_retryable());
+        assert!(Error::Api(Box::new(plain)).is_retryable());
     }
 }

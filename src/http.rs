@@ -214,11 +214,11 @@ impl Response {
         if self.is_success() {
             return Ok(self);
         }
-        Err(Error::Api(ApiError::from_body(
+        Err(Error::Api(Box::new(ApiError::from_body(
             self.status,
             self.reason.as_str(),
             self.body.as_slice(),
-        )))
+        ))))
     }
 }
 

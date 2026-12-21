@@ -399,14 +399,14 @@ impl QueryBuilder {
             Json::Array(mut items) => {
                 if items.len() > 1 {
                     // The same error that PostgREST gives for `single`.
-                    return Err(Error::Api(ApiError {
+                    return Err(Error::Api(Box::new(ApiError {
                         status: 406,
                         code: Some("PGRST116".to_string()),
                         message: format!("expected at most one row, got {}", items.len()),
                         details: None,
                         hint: None,
                         body: String::new(),
-                    }));
+                    })));
                 }
                 Ok(items.pop().unwrap_or(Json::Null))
             }
