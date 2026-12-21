@@ -1,0 +1,18 @@
+# This Cargo manifest is only for checking the crate with stock Rust on machines
+# without Rattle (e.g. Windows). The real build is Bazel: see BUILD.bazel.
+[package]
+name = "supabase-rattle"
+version = "0.1.0"
+edition = "2024"
+description = "A Supabase client for Rattle (PostgREST, Auth, Storage) with no dependencies"
+license = "MIT"
+
+[lib]
+name = "supabase"
+path = "src/lib.rs"
+
+[[example]]
+name = "todos"
+path = "examples/todos/src/main.rs"
+
+[dependencies]

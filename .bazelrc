@@ -1,0 +1,2 @@
+# Put your own options (e.g. a different Rattle path) in user.bazelrc.
+try-import %workspace%/user.bazelrc
