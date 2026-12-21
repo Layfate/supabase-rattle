@@ -6,11 +6,12 @@
 
 <p align="center">
   <a href="https://github.com/Layfate/supabase-rattle/actions/workflows/ci.yml"><img src="https://github.com/Layfate/supabase-rattle/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Layfate/supabase-rattle/actions/workflows/fuzz.yml"><img src="https://github.com/Layfate/supabase-rattle/actions/workflows/fuzz.yml/badge.svg" alt="Fuzz"></a>
 </p>
 
 A [Supabase](https://supabase.com) client for [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like language that proves programs correct down to machine code. It is in the spirit of [nedpals/supabase-go](https://github.com/nedpals/supabase-go).
 
-It covers the database (PostgREST), Auth (including OAuth with PKCE and the admin API), Storage and Edge Functions. It has **no dependencies**: Rattle has no package registry yet, so HTTP/1.1, JSON, URL encoding, SHA-256 and base64url are written here on top of Rattle's `std::net::TcpStream`.
+It covers the database (PostgREST), Auth (including MFA, anonymous sign-in and self-refreshing sessions), Storage (including resumable uploads), Edge Functions, Realtime (Broadcast, Presence, Postgres Changes) and the Management API. It has **no dependencies**: Rattle has no package registry, so HTTP/1.1, JSON, WebSockets, base64, SHA-1 and SHA-256 are written here on top of Rattle's `std::net::TcpStream`.
 
 ```rust
 use supabase::{Client, FromJson, Json};
@@ -26,7 +27,9 @@ impl FromJson for Todo {
     }
 }
 
-let client = Client::new("http://localhost:54321", "your-anon-key")?;
+// SUPABASE_URL, SUPABASE_KEY (sb_publishable_... or sb_secret_...),
+// and SUPABASE_TLS_BRIDGE for https:// projects.
+let client = Client::from_env()?;
 
 let todos: Vec<Todo> = client
     .from("todos")
@@ -40,107 +43,216 @@ client.from("todos").insert(Json::object().set("title", "Buy milk")).execute()?;
 
 ## Status
 
-- **Local Supabase only, for now.** Rattle's `std` has no TLS, so only `http://` URLs work. That covers a local stack from `supabase start` (`http://localhost:54321`), or a project behind a plain-HTTP proxy that you trust. Hosted projects (`https://*.supabase.co`) return `Error::TlsNotSupported`.
-- **Linux only.** Rattle runs only on x86-64 Linux. On Windows, use WSL.
-- **Checked with stock Rust, not yet with the Rattle compiler.** The code is in Rattle's [Rust dialect](https://github.com/anthropics/rattle/blob/main/rattle/tests/dialect/README.md) (`.rs` files) and only uses APIs that Rattle's `std` has. CI builds it with stock Rust on Ubuntu and runs 64 tests, but it hasn't been through `rattle` itself yet. Expect a few small fixes the first time. Reports and pull requests from people with a Rattle toolchain are very welcome.
-- **No Realtime.** Realtime needs websockets, and the hosted service needs TLS too.
-- Rattle is an unmaintained research preview. Don't use it, or this, in production.
+An **experimental** SDK for a research-preview language. Don't use it in production.
 
-## Build
+- **Tested against real Supabase.** CI starts a local Supabase stack and runs 17 integration tests against it, with both the new `sb_publishable_` / `sb_secret_` keys and the legacy JWT keys. They cover row level security, MFA, Realtime, resumable uploads, Edge Functions and type generation. 120+ unit and mock-server tests run too, and every parser is fuzzed.
+- **Not yet compiled by Rattle.** The code is in Rattle's [Rust dialect](https://github.com/anthropics/rattle/blob/main/rattle/tests/dialect/README.md) and keeps to its rules, but CI builds it with stock Rust. Bootstrapping Rattle needs x86-64 Linux, hours and 16–32 GB of memory, which hosted CI runners don't have. See [docs/RATTLE.md](docs/RATTLE.md) to build it natively. So **no proofs have run yet**; [VERIFICATION.md](VERIFICATION.md) lists what is planned and what is assumed.
+- **HTTPS goes through a bridge.** Rattle's `std` has no TLS, and this SDK doesn't write its own. `https://` projects work through `tools/tls-bridge`, a small rustls proxy on 127.0.0.1. See [docs/TLS.md](docs/TLS.md). Local stacks (`http://127.0.0.1:54321`) need nothing.
+- **Linux only**, like Rattle. On Windows, use WSL.
 
-You need a built Rattle toolchain. See [Rattle's README](https://github.com/anthropics/rattle/blob/main/rattle/README.md): bootstrapping takes a few hours and 16–32 GB of memory.
+The [roadmap](ROADMAP.md) has the details, and the [compatibility matrix](COMPATIBILITY.md) compares it with supabase-js and supabase-go.
 
-```sh
-# Next to this folder, so Rattle is at ../rattle/rattle (or change MODULE.bazel,
-# or put an override in user.bazelrc).
-git clone https://github.com/anthropics/rattle ../rattle
+## Install
 
-bazel build //:supabase          # builds the crate and proves it free of undefined behavior
-bazel test //:supabase_test      # runs every #[test], including the mock-server ones
-bazel run //examples/todos       # needs SUPABASE_URL and SUPABASE_KEY
+With Bazel, next to a Rattle checkout (see [docs/RATTLE.md](docs/RATTLE.md)):
+
+```starlark
+# MODULE.bazel
+bazel_dep(name = "supabase_rattle")
+git_override(
+    module_name = "supabase_rattle",
+    remote = "https://github.com/Layfate/supabase-rattle",
+    tag = "v0.4.0",
+)
 ```
 
-If proof generation chokes on something, `rattle build --unproved` or `proved = False` in `BUILD.bazel` gets you a working build without proofs.
+```starlark
+# BUILD.bazel
+rattle_binary(
+    name = "app",
+    deps = ["@supabase_rattle//:supabase", "@rattle//library/std"],
+)
+```
 
-To check the code without Rattle, on any OS, run `cargo test`. The `Cargo.toml` is only there for that.
+To try the code without Rattle, on any OS: `cargo test`. The `Cargo.toml` is only there for that.
 
-## Coming from supabase-go
+## Configuration
 
-| supabase-go | supabase-rattle |
+```rust
+let options = ClientOptions::default()
+    .timeout_seconds(10)          // connect, read and write (default 30)
+    .max_response_bytes(8 << 20)  // cap on buffered responses (default 64 MiB)
+    .header("x-app", "todos")     // sent with every request
+    .schema("api")                // default schema for queries
+    .tls_bridge("127.0.0.1:8443") // for https:// URLs
+    .keep_alive(true)             // pool connections (default)
+    .retry(RetryPolicy::default());  // 2 retries of idempotent requests
+let client = Client::with_options("https://abc.supabase.co", "sb_publishable_...", options)?;
+```
+
+`Client::from_env()` reads `SUPABASE_URL`, the key from `SUPABASE_KEY` (or `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_ANON_KEY`, `SUPABASE_SECRET_KEY`, `SUPABASE_SERVICE_ROLE_KEY`), and optionally `SUPABASE_TLS_BRIDGE`, `SUPABASE_TIMEOUT_SECONDS` and `SUPABASE_SCHEMA`.
+
+Keys: `sb_publishable_` keys are safe in apps that run on users' machines and act as the `anon` role. `sb_secret_` keys bypass row level security and belong on servers. Supabase retires the legacy `anon` and `service_role` JWT keys in early 2027; both kinds work here.
+
+You can also plug in your own `Transport` with `ClientOptions::transport`.
+
+## Database
+
+```rust
+// Joins (embedded resources), filters, ordering and paging.
+let (posts, total) = client
+    .from("posts")
+    .select("id,title,author:users(name),comments(body)")
+    .ilike("title", "%rattle%")
+    .or("status.eq.published,featured.is.true")
+    .order_nulls("published_at", false, false)
+    .order_foreign("comments", "created_at", false)
+    .limit_foreign("comments", 3)
+    .range(0, 19)
+    .count_exact()
+    .execute_with_count()?;
+
+// Bulk insert: rows may have different keys; missing ones get defaults.
+client.from("todos")
+    .insert(Json::array().push(Json::object().set("title", "a"))
+                         .push(Json::object().set("title", "b").set("done", true)))
+    .default_to_null(false)
+    .returning_minimal()
+    .execute()?;
+
+let sum = client.rpc("add_numbers", Json::object().set("a", 1).set("b", 2)).execute()?;
+```
+
+Verbs: `select`, `insert`, `upsert`, `upsert_on_conflict`, `update`, `delete`, and `rpc`. Filters: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `like_any_of`, `like_all_of`, `ilike_any_of`, `is`, `is_distinct`, `in_list`, `match_columns`, `not`, `or`, `contains`, `contained_by`, `overlaps`, the range operators, `text_search`, `text_search_with`, and `filter` for anything else. Modifiers: `order`, `order_nulls`, `order_foreign`, `limit`, `limit_foreign`, `offset`, `range`, `single`, `maybe_single`, `count_exact`, `count_planned`, `count_estimated`, `head`, `returning_minimal`, `default_to_null`, `csv`, `explain`, `rollback`, `schema`, `cancel_with`.
+
+### Typed queries and generated types
+
+```sh
+SUPABASE_URL=http://127.0.0.1:54321 SUPABASE_KEY=sb_secret_... bazel run //examples/gen_types > src/db.rs
+```
+
+This writes a struct per table and view, an `…Insert` struct (columns with defaults optional), constants for column names, and the `Table`, `FromJson` and `ToJson` impls:
+
+```rust
+let notes = client.table::<Notes>();
+let added = notes.insert(&[NotesInsert { id: None, body: "hi".to_string(), score: None, meta: None }])?;
+let (page, total) = notes.gte(Notes::SCORE, "5").order(Notes::ID, false).range(0, 9).execute_page()?;
+```
+
+## Auth
+
+```rust
+let auth = client.auth();
+let session = auth.sign_in("ana@example.com", "password")?;
+let as_ana = client.with_auth(session.access_token.as_str()); // queries run under RLS as Ana
+
+// Anonymous users, MFA, identities.
+let guest = auth.sign_in_anonymously(Json::object(), None)?;
+let factor = auth.mfa().enroll_totp(token, Some("phone"), None)?;   // show factor.qr_code
+let aal2 = auth.mfa().challenge_and_verify(token, factor.id.as_str(), "123456")?;
+let url = auth.link_identity(token, "github", Some("https://app/callback"), None)?;
+```
+
+Also: `sign_up`, `refresh`, `user`, `update_user`, `sign_out_with_scope`, `reset_password_for_email`, `send_magic_link`, `verify_otp`, OAuth with PKCE (`sign_in_with_provider_pkce`, `exchange_code_for_session`), `unlink_identity`, `mfa().assurance_level`, and the admin API (`admin()`: invite, create, list, get, update, delete and soft-delete users, `generate_link`, `delete_factor`).
+
+**Sessions that look after themselves**: `SessionManager` refreshes the token before it expires (once, under a lock, since refresh tokens rotate), saves it in a `SessionStore` (`MemoryStore`, or `FileStore` with mode 0600), tells listeners about changes, and can refresh in the background:
+
+```rust
+let manager = Arc::new(SessionManager::new(client.clone(), Arc::new(FileStore::new("session.json")))?);
+manager.on_change(|event, _| println!("{:?}", event));
+let _refresher = SessionManager::start_auto_refresh(&manager, Duration::from_secs(30));
+let rows = manager.client()?.from("todos").select("*").execute()?;
+```
+
+## Storage
+
+```rust
+let files = client.storage().from("avatars");
+files.upload("ana/face.png", &bytes, &FileOptions::new("image/png").upsert(true))?;
+files.download_to("ana/face.png", &mut std::fs::File::create("face.png")?)?;   // streamed
+
+// Big files: resumable (TUS) uploads in 6 MiB chunks, from any reader.
+let key = files.upload_resumable("videos/talk.mp4", &mut file, size, &FileOptions::new("video/mp4"))?;
+
+// Image transformations.
+let thumb = TransformOptions::new().width(200).height(200).resize("cover").quality(80);
+let url = files.public_url_with("ana/face.png", &thumb);
+```
+
+Also buckets (`list_buckets`, `create_bucket`, …), `list_with`, `move_file`, `copy_file`, `remove`, `exists`, `file_info`, signed URLs (with transforms and download names), signed upload URLs, metadata, and resuming an upload later (`resumable_offset`, `upload_chunks`).
+
+## Edge Functions
+
+```rust
+let reply = client.functions().invoke_with_options(
+    "resize",
+    &InvokeOptions::default()
+        .bytes(image, "image/png")
+        .header("x-size", "200")
+        .region(FunctionRegion::EuWest2)
+        .timeout_seconds(60),
+)?;
+let resized: Vec<u8> = reply.body;
+```
+
+## Realtime
+
+```rust
+let mut realtime = client.realtime().connect()?;
+realtime.join("room-1", ChannelConfig::default()
+    .broadcast_self(true)
+    .presence_key("ana")
+    .postgres_changes(PostgresChanges::on(ChangeEvent::Insert, "public", Some("messages"))))?;
+realtime.track("room-1", Json::object().set("status", "online"))?;
+realtime.broadcast("room-1", "typing", Json::object().set("user", "ana"))?;
+loop {
+    match realtime.next_event(Some(Duration::from_secs(1)))? {
+        Some(RealtimeEvent::PostgresChange { change, .. }) => println!("new row {}", change.record),
+        Some(RealtimeEvent::Broadcast { event, payload, .. }) => println!("{} {}", event, payload),
+        Some(RealtimeEvent::PresenceSync { .. }) => println!("{:?}", realtime.presence("room-1")),
+        Some(other) => println!("{:?}", other),
+        None => {}
+    }
+}
+```
+
+`next_event` also sends heartbeats and reconnects with backoff, rejoining every channel. Postgres Changes start once Realtime sends a `System` event with status `ok`. `set_auth` switches channels to a refreshed token.
+
+## Errors, retries and cancellation
+
+Every call returns `supabase::Result<T>`. `Error::Api(ApiError)` carries the status, the service's `code` (such as `23505` or `invalid_credentials`), message, details and hint. Other variants are `Io`, `Timeout`, `Cancelled`, `TlsNotSupported`, `Protocol`, `Json`, `Realtime`, `InvalidUrl` and `InvalidInput`. `error.is_retryable()` says whether trying again may help.
+
+`Client::execute` already retries idempotent requests (GET, HEAD, PUT, DELETE) on connection errors, timeouts, 408, 429 and 5xx gateway errors, with exponential backoff and `Retry-After`. Inserts and other POSTs are never retried for you.
+
+To stop a request from another thread, pass a `CancelToken` with `.cancel_with(&token)` and call `token.cancel()`.
+
+## Management API
+
+```rust
+// tls-bridge --listen 127.0.0.1:8444 --target api.supabase.com
+let management = ManagementClient::new("sbp_...", ClientOptions::default().tls_bridge("127.0.0.1:8444"))?;
+let keys = management.list_api_keys("abcdefghijklmnop", false)?;
+let rows = management.run_query("abcdefghijklmnop", "select count(*) from todos")?;
+```
+
+## Examples
+
+| Example | What it shows |
 |---|---|
-| `supabase.CreateClient(url, key)` | `Client::new(url, key)?` or `Client::with_options(url, key, options)?` |
-| `client.DB.From("t").Select("*", "", false).Eq("id", "1").Execute(&out)` | `client.from("t").select("*").eq("id", "1").execute_as::<Vec<Row>>()?` |
-| `.Insert(row, false, "", "", "")` | `.insert(row.to_json())` |
-| `.Upsert(row, "email", "", "")` | `.upsert_on_conflict(row, "email")` |
-| `.Update(values, "", "").Eq(...)` | `.update(values).eq(...)` |
-| `.Delete("", "").Eq(...)` | `.delete().eq(...)` |
-| `client.DB.Rpc("fn", "", params)` | `client.rpc("fn", params).execute()?` |
-| `client.Auth.SignUp(ctx, creds)` | `client.auth().sign_up(email, password)?` |
-| `client.Auth.SignIn(ctx, creds)` | `client.auth().sign_in(email, password)?` |
-| `client.Auth.RefreshUser(ctx, token, refresh)` | `client.auth().refresh(refresh_token)?` |
-| `client.Auth.User(ctx, token)` | `client.auth().user(token)?` |
-| `client.Auth.UpdateUser(ctx, token, data)` | `client.auth().update_user(token, attributes)?` |
-| `client.Auth.SignOut(ctx, token)` | `client.auth().sign_out(token)?` |
-| `client.Auth.SendMagicLink(ctx, email)` | `client.auth().send_magic_link(email)?` |
-| `client.Auth.ResetPasswordForEmail(ctx, email)` | `client.auth().reset_password_for_email(email)?` |
-| `client.Auth.SignInWithProvider(opts)` | `client.auth().sign_in_with_provider(provider, redirect, scopes)` |
-| `client.Auth.ExchangeCode(ctx, opts)` | `client.auth().exchange_code_for_session(code, verifier)?` |
-| `client.Auth.InviteUserByEmail(ctx, email)` | `client.auth().admin().invite_user_by_email(email)?` |
-| `client.Admin.CreateUser(ctx, params)` | `client.auth().admin().create_user(attributes)?` |
-| `client.Storage.CreateBucket(...)` | `client.storage().create_bucket(id, public)?` |
-| `client.Storage.From("b").Upload(path, file)` | `client.storage().from("b").upload(path, &bytes, &FileOptions::new("image/png"))?` |
-| `client.Storage.From("b").GetPublicUrl(path)` | `client.storage().from("b").public_url(path)` |
+| [`examples/todos`](examples/todos/src/main.rs) | CRUD with your own `FromJson` / `ToJson` types |
+| [`examples/typed`](examples/typed/src/main.rs) | Generated types and `client.table::<T>()` |
+| [`examples/gen_types`](examples/gen_types/src/main.rs) | The type generator |
+| [`examples/ping`](examples/ping/src/main.rs) | Checking a project or a TLS bridge |
+| [`examples/bench`](examples/bench/src/main.rs) | The benchmark (with `bench/js` and `bench/go`) |
 
-The other differences:
+## More
 
-- **JSON is a value, not reflection.** Rattle has no procedural macros, so there is no serde. Build bodies with `Json::object().set(..)`, and read results with `.get("field")`, `.at(i)`, `.as_str()` and the like. Or implement `ToJson` and `FromJson` for your types (`Json::field` does most of the work) and use `execute_as::<T>()`. Numbers keep their exact text, so a `bigint` never loses precision.
-- **Errors are values.** Every call returns `supabase::Result<T>`. `Error::Api { status, message, body }` carries PostgREST's, Auth's or Storage's message.
-- **Acting as a user:** `client.with_auth(session.access_token.as_str())` gives a client whose queries run under row level security as that user.
-
-## API
-
-**Client**
-- `Client::new(url, key)` and `Client::with_options(url, key, ClientOptions)`. `ClientOptions` sets a timeout, a response-size cap (64 MiB by default), extra headers and a default schema.
-- `client.with_auth(access_token)` acts as a signed-in user.
-
-**Database** (`client.from(table)` / `client.rpc(function, params)`)
-- Verbs: `select`, `insert`, `upsert`, `upsert_on_conflict`, `update`, `delete`
-- Filters: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `is`, `in_list`, `match_columns`, `not`, `or`, `contains`, `contained_by`, `overlaps`, `text_search`, and `filter(column, operator, value)` for any other
-- Modifiers: `order`, `limit`, `offset`, `range`, `single`, `maybe_single`, `count_exact`, `head`, `returning_minimal`, `csv`, `schema`
-- Running: `execute()`, `execute_as::<T>()`, `execute_with_count()`, `execute_text()`, and `build()` for the `Request` without sending it
-
-**Auth** (`client.auth()`)
-- `sign_up`, `sign_up_with_data`, `sign_in`, `refresh`, `user`, `update_user`, `sign_out`
-- `reset_password_for_email`, `send_magic_link`, `verify_otp`
-- OAuth: `sign_in_with_provider`, `sign_in_with_provider_pkce` and `exchange_code_for_session`, with `pkce::generate_code_verifier()`
-- Admin, with the service-role key (`.admin()`): `invite_user_by_email`, `create_user`, `list_users`, `get_user`, `update_user`, `delete_user`
-
-**Storage** (`client.storage()`)
-- Buckets: `list_buckets`, `get_bucket`, `create_bucket`, `update_bucket`, `empty_bucket`, `delete_bucket`
-- Files (`.from(bucket)`): `upload`, `update`, `download`, `exists`, `file_info`, `list`, `list_with(ListOptions)`, `remove`, `move_file`, `copy_file`
-- URLs: `public_url`, `create_signed_url`, `create_signed_urls`, `create_signed_upload_url`, `upload_to_signed_url`
-
-**Edge Functions** (`client.functions()`): `invoke(name, &json)` and `invoke_with(name, method, body, content_type, headers)`
-
-## Layout
-
-| File | What it does |
-|---|---|
-| `src/json.rs` | JSON value, parser (depth-limited), writer, and `ToJson` / `FromJson` |
-| `src/url.rs` | URL parsing and percent-encoding |
-| `src/http.rs` | HTTP/1.1 request encoder, response parser (Content-Length, chunked), TCP transport with limits |
-| `src/client.rs` | `Client` and `ClientOptions` |
-| `src/postgrest.rs` | Query builder |
-| `src/auth.rs` | Supabase Auth and its admin API |
-| `src/pkce.rs` | SHA-256 and base64url for PKCE |
-| `src/storage.rs` | Supabase Storage |
-| `src/functions.rs` | Edge Functions |
-| `src/mock_tests.rs` | End-to-end tests against a fake server on 127.0.0.1 |
-| `src/stress_tests.rs` | 65,000 random and mutated inputs into the parsers, which must never panic |
-
-## Where proofs could go next
-
-In the Rust dialect, a panic aborts the whole process. So the first thing worth proving is that the parsers never panic on any input. `stress_tests.rs` only samples that; a proof would cover every input. `json.rs`, `url.rs`, `pkce.rs`, and `http.rs`'s `encode_request`, `parse_response` and `decode_chunked` do no IO, so they're the place to start. To begin adding `ensures` clauses, move a file to `.rt` with `#![dialect(Rust)]`. See [CONTRIBUTING.md](CONTRIBUTING.md).
+- [ARCHITECTURE.md](ARCHITECTURE.md): how it fits together
+- [VERIFICATION.md](VERIFICATION.md): what is proved, tested and assumed
+- [SECURITY.md](SECURITY.md): reporting problems, and how secrets are handled
+- [COMPATIBILITY.md](COMPATIBILITY.md): next to supabase-js and supabase-go
+- [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md)
+- API reference: `cargo doc --open`, or the [published docs](https://layfate.github.io/supabase-rattle/supabase/)
 
 ## License
 

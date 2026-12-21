@@ -9,12 +9,23 @@ Thanks for helping. The most useful contributions right now:
 ## Checking a change
 
 ```sh
-cargo fmt
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-CI runs the same checks on Ubuntu. Add a test for every change: a unit test beside the code for pure logic, or a test in `src/mock_tests.rs` for anything that goes over the network.
+CI runs the same checks on Ubuntu, then the integration tests against a real local Supabase. To run those yourself, with Docker and the Supabase CLI:
+
+```sh
+supabase start
+supabase status -o env   # then export SUPABASE_URL, and the keys as
+                         # SUPABASE_PUBLISHABLE_KEY / SUPABASE_SECRET_KEY
+SUPABASE_INTEGRATION=1 cargo test integration_tests
+```
+
+Fuzzing needs nightly Rust and cargo-fuzz: `cd fuzz && cargo +nightly fuzz run json`.
+
+Add a test for every change: a unit test beside the code for pure logic, a test in `src/mock_tests.rs` for anything that goes over the network, and one in `src/integration_tests.rs` if it depends on how Supabase behaves.
 
 ## Writing code that Rattle accepts
 
@@ -24,7 +35,10 @@ The crate has to build both as stock Rust and as Rattle's [Rust dialect](https:/
 - **Spell out derefs of `&&str`** (`*value`) instead of relying on auto-deref. Clippy's `explicit_auto_deref` is allowed in `lib.rs` for this reason.
 - **Arithmetic panics on overflow, and a panic aborts the process.** Use `wrapping_*`, `checked_*` or `saturating_*` wherever input could overflow, as `pkce.rs` and `http.rs` do.
 - **Don't destructure arrays** with patterns like `let [a, b] = array;`. Index them instead.
-- **No procedural macros, no build scripts and no crates.** Everything lives in `src/`.
+- **No procedural macros, no build scripts and no crates.** Everything lives in `src/`. (`tools/tls-bridge` and `fuzz/` are ordinary Rust and may use crates; the library may not.)
+- **`env!` reads only Bazel's `crate_env`.** Keep `BUILD.bazel`'s `CARGO_PKG_VERSION` equal to `Cargo.toml`'s version; the release workflow checks it.
+- **Locks:** call `crate::sync::lock(&mutex)`, not `mutex.lock()`, since the two `std`s differ there.
+- **Avoid `let ... else`** as well as let chains, for the same reason.
 - **Avoid newer syntax** such as `let` chains, since the dialect may not have it. Clippy's `collapsible_if` is allowed for this reason.
 - **Only an unconfined function can use a socket.** The crate root is a `.rs` file, which makes the whole crate unconfined, so this holds as long as the root stays `lib.rs`.
 

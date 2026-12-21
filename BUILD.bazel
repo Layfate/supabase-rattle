@@ -7,7 +7,7 @@ rattle_library(
     # Picks Rattle's std signatures where they differ from Rust's (src/sync.rs).
     crate_features = ["rattle"],
     # env!("CARGO_PKG_VERSION") in src/http.rs: Rattle's env! reads only crate_env.
-    crate_env = {"CARGO_PKG_VERSION": "0.2.0"},
+    crate_env = {"CARGO_PKG_VERSION": "0.4.0"},
     visibility = ["//visibility:public"],
 )
 
