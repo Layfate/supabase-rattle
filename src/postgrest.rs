@@ -84,6 +84,31 @@ impl QueryBuilder {
         builder
     }
 
+    /// For several rows, names every column any of them has, as PostgREST
+    /// needs when the rows' keys differ. Missing keys become `null`, or the
+    /// column default with [`QueryBuilder::default_to_null`]`(false)`.
+    fn set_columns(&mut self, rows: &Json) {
+        let items = match rows {
+            Json::Array(items) if items.len() > 1 => items,
+            _ => return,
+        };
+        let mut names: Vec<String> = Vec::new();
+        for item in items.iter() {
+            if let Some(pairs) = item.as_object() {
+                for pair in pairs.iter() {
+                    if !names.contains(&pair.0) {
+                        names.push(pair.0.clone());
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let quoted: Vec<String> = names.iter().map(|name| format!("\"{}\"", name)).collect();
+        self.set_query("columns", quoted.join(","));
+    }
+
     fn set_query(&mut self, key: &str, value: String) {
         self.query.retain(|pair| pair.0.as_str() != key);
         self.query.push((key.to_string(), value));
@@ -106,6 +131,7 @@ impl QueryBuilder {
     /// Inserts one row (an object) or several (an array of objects). The new
     /// rows are returned.
     pub fn insert(mut self, rows: Json) -> QueryBuilder {
+        self.set_columns(&rows);
         self.method = Method::Post;
         self.body = Some(rows);
         self.prefer.push("return=representation".to_string());
@@ -114,6 +140,7 @@ impl QueryBuilder {
 
     /// Inserts, or updates rows whose primary key already exists.
     pub fn upsert(mut self, rows: Json) -> QueryBuilder {
+        self.set_columns(&rows);
         self.method = Method::Post;
         self.body = Some(rows);
         self.prefer.push("return=representation".to_string());
@@ -630,6 +657,56 @@ mod tests {
 
     fn client() -> Client {
         Client::new("http://localhost:54321", "anon").unwrap()
+    }
+
+    #[test]
+    fn builds_advanced_operations() {
+        let request = client()
+            .from("posts")
+            .select("title,comments(body)")
+            .like_any_of("title", &["a%", "b\"c%"])
+            .is_distinct("status", "null")
+            .range_lt("during", "[1,5)")
+            .text_search_with("body", "cat & dog", "plfts", Some("english"))
+            .order_nulls("rank", false, true)
+            .order_foreign("comments", "created_at", false)
+            .limit_foreign("comments", 3)
+            .count_planned()
+            .build();
+        assert_eq!(
+            request.url,
+            "http://localhost:54321/rest/v1/posts?select=title%2Ccomments%28body%29\
+             &title=like%28any%29.%7B%22a%25%22%2C%22b%5C%22c%25%22%7D\
+             &status=isdistinct.null&during=sl.%5B1%2C5%29\
+             &body=plfts%28english%29.cat%20%26%20dog&order=rank.desc.nullsfirst\
+             &comments.order=created_at.desc&comments.limit=3"
+        );
+        assert_eq!(request.header_value("Prefer"), Some("count=planned"));
+
+        let request = client()
+            .from("posts")
+            .insert(
+                Json::array()
+                    .push(Json::object().set("a", 1))
+                    .push(Json::object().set("a", 2).set("b", 3)),
+            )
+            .default_to_null(false)
+            .rollback()
+            .build();
+        assert_eq!(
+            request.header_value("Prefer"),
+            Some("return=representation,missing=default,tx=rollback")
+        );
+        assert_eq!(
+            request.url,
+            "http://localhost:54321/rest/v1/posts?columns=%22a%22%2C%22b%22"
+        );
+
+        let request = client().from("posts").select("*").explain(true).build();
+        assert_eq!(
+            request.header_value("Accept"),
+            Some("application/vnd.pgrst.plan+json; options=analyze")
+        );
     }
 
     #[test]
