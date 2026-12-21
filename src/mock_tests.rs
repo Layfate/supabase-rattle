@@ -1189,3 +1189,24 @@ fn calls_the_management_api() {
         Some(401)
     );
 }
+
+#[test]
+fn broadcasts_over_http() {
+    let (url, seen) = serve(vec![
+        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".to_string(),
+    ]);
+    let client = Client::new(url.as_str(), "sb_secret_abc").unwrap();
+    client
+        .realtime()
+        .broadcast_http(&[("room", "ping", Json::object().set("n", 1))], false)
+        .unwrap();
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        "POST /realtime/v1/api/broadcast HTTP/1.1"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&request.body),
+        "{\"messages\":[{\"topic\":\"room\",\"event\":\"ping\",\"payload\":{\"n\":1},\"private\":false}]}"
+    );
+}
