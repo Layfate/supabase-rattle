@@ -77,6 +77,15 @@ fn serve(responses: Vec<String>) -> (String, mpsc::Receiver<Seen>) {
                 head: String::from_utf8_lossy(&raw[..end]).to_string(),
                 body: raw[end + 4..].to_vec(),
             };
+            // Say so, or the client would pool this connection, which we close.
+            let response = match response.find("\r\n") {
+                Some(end) => format!(
+                    "{}\r\nConnection: close{}",
+                    &response[..end],
+                    &response[end..]
+                ),
+                None => response,
+            };
             stream.write_all(response.as_bytes()).unwrap();
             sender.send(seen).unwrap();
         }
@@ -118,7 +127,7 @@ fn selects_rows() {
     );
     assert!(request.has_header("apikey: anon"));
     assert!(request.has_header("Authorization: Bearer anon"));
-    assert!(request.has_header("Connection: close"));
+    assert!(request.has_header("Connection: keep-alive"));
 }
 
 #[test]
@@ -159,11 +168,10 @@ fn reports_api_errors() {
     let (url, _seen) = serve(vec![json_response("404 Not Found", body)]);
     let client = Client::new(url.as_str(), "anon").unwrap();
     match client.from("nope").select("*").execute() {
-        Err(Error::Api {
-            status, message, ..
-        }) => {
-            assert_eq!(status, 404);
-            assert_eq!(message, "relation \"public.nope\" does not exist");
+        Err(Error::Api(api)) => {
+            assert_eq!(api.status, 404);
+            assert_eq!(api.code.as_deref(), Some("42P01"));
+            assert_eq!(api.message, "relation \"public.nope\" does not exist");
         }
         other => panic!("unexpected {:?}", other),
     }
@@ -474,13 +482,136 @@ fn times_out_on_a_silent_server() {
         thread::sleep(std::time::Duration::from_secs(5));
         drop(stream);
     });
-    let options = crate::ClientOptions::default().timeout_seconds(1);
+    let options = crate::ClientOptions::default()
+        .timeout_seconds(1)
+        .retry(crate::RetryPolicy::none());
     let url = format!("http://127.0.0.1:{}", port);
     let client = Client::with_options(url.as_str(), "anon", options).unwrap();
     let started = std::time::Instant::now();
-    assert!(matches!(
-        client.from("todos").select("*").execute(),
-        Err(Error::Io(_))
-    ));
+    assert_eq!(
+        client.from("todos").select("*").execute().unwrap_err(),
+        Error::Timeout
+    );
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
+}
+
+/// Answers `count` requests on one connection, as keep-alive allows.
+fn serve_keep_alive(count: usize) -> (String, mpsc::Receiver<Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buffer = [0u8; 4096];
+        for index in 0..count {
+            loop {
+                if let Some(end) = find(raw.as_slice(), b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..end]).to_string();
+                    let total = end + 4 + content_length(head.as_str());
+                    if raw.len() >= total {
+                        let seen = Seen {
+                            head,
+                            body: raw[end + 4..total].to_vec(),
+                        };
+                        raw.drain(..total);
+                        sender.send(seen).unwrap();
+                        break;
+                    }
+                }
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    return;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+            }
+            // Alternate framings, to check that each leaves the connection usable.
+            let response = if index % 2 == 0 {
+                json_response("200 OK", format!("[{}]", index).as_str())
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n[\r\n{:x}\r\n{}]\r\n0\r\n\r\n",
+                    index.to_string().len() + 1,
+                    index
+                )
+            };
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    (format!("http://127.0.0.1:{}", port), receiver)
+}
+
+#[test]
+fn reuses_one_connection() {
+    let (url, seen) = serve_keep_alive(4);
+    let client = Client::new(url.as_str(), "anon").unwrap();
+    for index in 0..4 {
+        let rows = client
+            .from("todos")
+            .insert(Json::object().set("n", index))
+            .execute()
+            .unwrap();
+        assert_eq!(rows.at(0).unwrap().as_i64(), Some(index as i64));
+        let request = seen.recv().unwrap();
+        assert!(request.has_header("Connection: keep-alive"));
+    }
+}
+
+#[test]
+fn streams_downloads_and_cancels() {
+    let body = "x".repeat(100_000);
+    let (url, _seen) = serve(vec![format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )]);
+    let client = Client::with_options(
+        url.as_str(),
+        "anon",
+        crate::ClientOptions::default().max_response_bytes(10),
+    )
+    .unwrap();
+    // Streaming isn't bound by the buffering cap.
+    let mut sink: Vec<u8> = Vec::new();
+    client
+        .storage()
+        .from("big")
+        .download_to("file.bin", &mut sink)
+        .unwrap();
+    assert_eq!(sink.len(), 100_000);
+
+    // A server that never answers, and a cancel from another thread.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        thread::sleep(std::time::Duration::from_secs(5));
+        drop(stream);
+    });
+    let client = Client::new(format!("http://127.0.0.1:{}", port).as_str(), "anon").unwrap();
+    let token = crate::CancelToken::new();
+    let canceller = token.clone();
+    thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(200));
+        canceller.cancel();
+    });
+    let started = std::time::Instant::now();
+    let result = client
+        .from("todos")
+        .select("*")
+        .cancel_with(&token)
+        .execute();
+    assert_eq!(result.unwrap_err(), Error::Cancelled);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn retries_gateway_errors_on_reads() {
+    let (url, _seen) = serve(vec![
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_string(),
+        json_response("200 OK", "[1]"),
+    ]);
+    let client = Client::new(url.as_str(), "anon").unwrap();
+    let rows = client.from("todos").select("*").execute().unwrap();
+    assert_eq!(rows, Json::parse("[1]").unwrap());
 }

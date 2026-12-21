@@ -7,6 +7,9 @@ edition = "2024"
 description = "A Supabase client for Rattle (PostgREST, Auth, Storage) with no dependencies"
 license = "MIT"
 
+[workspace]
+members = ["tools/tls-bridge"]
+
 [lib]
 name = "supabase"
 path = "src/lib.rs"
@@ -14,5 +17,14 @@ path = "src/lib.rs"
 [[example]]
 name = "todos"
 path = "examples/todos/src/main.rs"
+
+[[example]]
+name = "ping"
+path = "examples/ping/src/main.rs"
+
+[features]
+# Only for the Bazel build: picks Rattle's std signatures (see src/sync.rs).
+# Leave it off with cargo.
+rattle = []
 
 [dependencies]

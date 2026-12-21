@@ -89,7 +89,7 @@ impl FileOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Storage {
     client: Client,
 }
@@ -112,7 +112,7 @@ impl Storage {
             Some(body) => request.json(body),
             None => request,
         };
-        request.send()?.error_for_status()?.json()
+        self.client.execute(request)?.error_for_status()?.json()
     }
 
     pub fn list_buckets(&self) -> Result<Vec<Bucket>> {
@@ -238,7 +238,7 @@ pub struct SignedUpload {
     pub path: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct BucketApi {
     client: Client,
     bucket: String,
@@ -268,7 +268,7 @@ impl BucketApi {
         if let Some(seconds) = &options.cache_control {
             request.set_header("Cache-Control", format!("max-age={}", seconds).as_str());
         }
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         // The answer is {"Key": "bucket/path"}.
         Ok(json
             .str_field("Key")
@@ -292,7 +292,7 @@ impl BucketApi {
             .client
             .request(Method::Get, self.object_path(path).as_str())
             .header("Accept", "*/*");
-        let response = request.send()?.error_for_status()?;
+        let response = self.client.execute(request)?.error_for_status()?;
         Ok(response.body)
     }
 
@@ -303,6 +303,17 @@ impl BucketApi {
             encode_component(self.bucket.as_str()),
             encode_path(path.trim_start_matches('/'))
         )
+    }
+
+    /// Streams the file into `sink` as it arrives, so a large file needn't
+    /// fit in memory.
+    pub fn download_to(&self, path: &str, sink: &mut dyn std::io::Write) -> Result<()> {
+        let request = self
+            .client
+            .request(Method::Get, self.object_path(path).as_str())
+            .header("Accept", "*/*");
+        self.client.execute_to(request, sink)?.error_for_status()?;
+        Ok(())
     }
 
     /// The files and folders directly inside `prefix` (`""` for the root),
@@ -333,7 +344,7 @@ impl BucketApi {
             body = body.set("search", search.as_str());
         }
         let request = self.client.request(Method::Post, path.as_str()).json(&body);
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         let mut files = Vec::new();
         for item in json_array(&json)?.iter() {
             files.push(FileObject::from_json(item)?);
@@ -356,7 +367,7 @@ impl BucketApi {
             .client
             .request(Method::Delete, path.as_str())
             .json(&body);
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         let mut files = Vec::new();
         for item in json_array(&json)?.iter() {
             files.push(FileObject::from_json(item)?);
@@ -374,7 +385,7 @@ impl BucketApi {
             .client
             .request(Method::Post, "/storage/v1/object/move")
             .json(&body);
-        request.send()?.error_for_status()?;
+        self.client.execute(request)?.error_for_status()?;
         Ok(())
     }
 
@@ -390,7 +401,7 @@ impl BucketApi {
             .client
             .request(Method::Post, target.as_str())
             .json(&body);
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         match json.str_field("signedURL") {
             Some(signed) => Ok(format!("{}/storage/v1{}", self.client.url(), signed)),
             None => Err(Error::Json("the answer has no \"signedURL\"".to_string())),
@@ -407,7 +418,7 @@ impl BucketApi {
             .client
             .request(Method::Post, "/storage/v1/object/copy")
             .json(&body);
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         Ok(json
             .str_field("Key")
             .unwrap_or_else(|| format!("{}/{}", self.bucket, to)))
@@ -418,7 +429,7 @@ impl BucketApi {
         let request = self
             .client
             .request(Method::Get, self.prefixed("info", path).as_str());
-        request.send()?.error_for_status()?.json()
+        self.client.execute(request)?.error_for_status()?.json()
     }
 
     /// Whether a file is there.
@@ -426,7 +437,7 @@ impl BucketApi {
         let request = self
             .client
             .request(Method::Head, self.object_path(path).as_str());
-        let response = request.send()?;
+        let response = self.client.execute(request)?;
         if response.is_success() {
             Ok(true)
         } else if response.status == 400 || response.status == 404 {
@@ -454,7 +465,7 @@ impl BucketApi {
             .client
             .request(Method::Post, target.as_str())
             .json(&body);
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         let mut out = Vec::new();
         for item in json_array(&json)?.iter() {
             out.push(SignedUrl {
@@ -474,7 +485,7 @@ impl BucketApi {
         let request = self
             .client
             .request(Method::Post, self.prefixed("upload/sign", path).as_str());
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         let relative = match json.str_field("url") {
             Some(url) => url,
             None => return Err(Error::Json("the answer has no \"url\"".to_string())),
@@ -515,7 +526,7 @@ impl BucketApi {
             .request(Method::Put, target.as_str())
             .bytes(bytes.to_vec(), options.content_type.as_str());
         request.set_header("x-upsert", if options.upsert { "true" } else { "false" });
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         Ok(json
             .str_field("Key")
             .unwrap_or_else(|| format!("{}/{}", self.bucket, path)))

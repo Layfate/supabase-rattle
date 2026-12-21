@@ -11,12 +11,13 @@
 //! ```
 
 use crate::client::Client;
-use crate::error::{Error, Result};
+use crate::error::{ApiError, Error, Result};
 use crate::http::{Method, Request};
 use crate::json::{FromJson, Json};
+use crate::transport::CancelToken;
 use crate::url::{encode_component, query_string};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct QueryBuilder {
     client: Client,
     /// The table, or `rpc/function`.
@@ -30,6 +31,7 @@ pub struct QueryBuilder {
     maybe_single: bool,
     counted: bool,
     csv: bool,
+    cancel: Option<CancelToken>,
 }
 
 impl QueryBuilder {
@@ -46,6 +48,7 @@ impl QueryBuilder {
             maybe_single: false,
             counted: false,
             csv: false,
+            cancel: None,
         }
     }
 
@@ -302,6 +305,12 @@ impl QueryBuilder {
         self
     }
 
+    /// Lets another thread stop the query with [`CancelToken::cancel`].
+    pub fn cancel_with(mut self, token: &CancelToken) -> QueryBuilder {
+        self.cancel = Some(token.clone());
+        self
+    }
+
     /// Uses another exposed schema than `public`.
     pub fn schema(mut self, name: &str) -> QueryBuilder {
         self.schema = Some(name.to_string());
@@ -343,6 +352,7 @@ impl QueryBuilder {
             };
             request.set_header(header, schema.as_str());
         }
+        request.cancel = self.cancel.clone();
         match &self.body {
             Some(body) => request.json(body),
             None => request,
@@ -352,7 +362,7 @@ impl QueryBuilder {
     /// Runs the query and returns the rows (or the row, after `single` or
     /// `maybe_single`).
     pub fn execute(&self) -> Result<Json> {
-        let response = self.build().send()?.error_for_status()?;
+        let response = self.client.execute(self.build())?.error_for_status()?;
         self.shape(response.json()?)
     }
 
@@ -364,7 +374,7 @@ impl QueryBuilder {
 
     /// Runs the query and also returns the total count, after `count_exact`.
     pub fn execute_with_count(&self) -> Result<(Json, Option<u64>)> {
-        let response = self.build().send()?.error_for_status()?;
+        let response = self.client.execute(self.build())?.error_for_status()?;
         let count = match response.header("Content-Range") {
             Some(range) => parse_count(range)?,
             None => None,
@@ -374,7 +384,10 @@ impl QueryBuilder {
 
     /// Runs the query and returns the body as text, as after `csv`.
     pub fn execute_text(&self) -> Result<String> {
-        self.build().send()?.error_for_status()?.text()
+        self.client
+            .execute(self.build())?
+            .error_for_status()?
+            .text()
     }
 
     /// Applies `maybe_single` to the rows that came back.
@@ -385,11 +398,15 @@ impl QueryBuilder {
         match rows {
             Json::Array(mut items) => {
                 if items.len() > 1 {
-                    return Err(Error::Api {
+                    // The same error that PostgREST gives for `single`.
+                    return Err(Error::Api(ApiError {
                         status: 406,
+                        code: Some("PGRST116".to_string()),
                         message: format!("expected at most one row, got {}", items.len()),
+                        details: None,
+                        hint: None,
                         body: String::new(),
-                    });
+                    }));
                 }
                 Ok(items.pop().unwrap_or(Json::Null))
             }

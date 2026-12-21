@@ -11,7 +11,7 @@ use crate::http::{Method, Response};
 use crate::json::Json;
 use crate::url::encode_path;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Functions {
     client: Client,
 }
@@ -37,7 +37,7 @@ impl Functions {
             .request(Method::Post, Functions::path(name).as_str())
             .json(body)
             .header("Accept", "*/*");
-        request.send()?.error_for_status()
+        self.client.execute(request)?.error_for_status()
     }
 
     /// Calls the function with any method, body and extra headers.
@@ -59,6 +59,6 @@ impl Functions {
         for pair in headers.iter() {
             request.set_header(pair.0, pair.1);
         }
-        request.send()?.error_for_status()
+        self.client.execute(request)?.error_for_status()
     }
 }

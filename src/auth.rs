@@ -106,7 +106,7 @@ impl OtpType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Auth {
     client: Client,
 }
@@ -118,7 +118,7 @@ impl Auth {
 
     fn post(&self, path: &str, body: &Json) -> Result<Json> {
         let request = self.client.request(Method::Post, path).json(body);
-        request.send()?.error_for_status()?.json()
+        self.client.execute(request)?.error_for_status()?.json()
     }
 
     /// Creates a user with an email and a password.
@@ -172,7 +172,7 @@ impl Auth {
         let request = self
             .client
             .request_as(Method::Get, "/auth/v1/user", access_token);
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         User::from_json(&json)
     }
 
@@ -183,7 +183,7 @@ impl Auth {
             .client
             .request_as(Method::Put, "/auth/v1/user", access_token)
             .json(&attributes);
-        let json = request.send()?.error_for_status()?.json()?;
+        let json = self.client.execute(request)?.error_for_status()?.json()?;
         User::from_json(&json)
     }
 
@@ -192,7 +192,7 @@ impl Auth {
         let request = self
             .client
             .request_as(Method::Post, "/auth/v1/logout", access_token);
-        request.send()?.error_for_status()?;
+        self.client.execute(request)?.error_for_status()?;
         Ok(())
     }
 
@@ -287,7 +287,7 @@ impl Auth {
 }
 
 /// The admin half of Auth (`/auth/v1/admin`), which needs the service-role key.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct AuthAdmin {
     client: Client,
 }
@@ -299,7 +299,7 @@ impl AuthAdmin {
             Some(body) => request.json(body),
             None => request,
         };
-        request.send()?.error_for_status()?.json()
+        self.client.execute(request)?.error_for_status()?.json()
     }
 
     fn user_path(id: &str) -> String {

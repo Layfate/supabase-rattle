@@ -4,6 +4,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "supabase",
     deps = ["@rattle//library/std"],
+    # Picks Rattle's std signatures where they differ from Rust's (src/sync.rs).
+    crate_features = ["rattle"],
     visibility = ["//visibility:public"],
 )
 
