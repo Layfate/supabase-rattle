@@ -9,7 +9,7 @@
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::http::Method;
-use crate::json::Json;
+use crate::json::{FromJson, Json};
 use crate::url::{encode_component, encode_path};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,8 +20,8 @@ pub struct Bucket {
     pub raw: Json,
 }
 
-impl Bucket {
-    pub fn from_json(json: &Json) -> Result<Bucket> {
+impl FromJson for Bucket {
+    fn from_json(json: &Json) -> Result<Bucket> {
         let id = match json.str_field("id") {
             Some(id) => id,
             None => return Err(Error::Json("the bucket has no \"id\"".to_string())),
@@ -47,8 +47,8 @@ pub struct FileObject {
     pub raw: Json,
 }
 
-impl FileObject {
-    pub fn from_json(json: &Json) -> Result<FileObject> {
+impl FromJson for FileObject {
+    fn from_json(json: &Json) -> Result<FileObject> {
         match json.str_field("name") {
             Some(name) => Ok(FileObject {
                 name,
@@ -172,6 +172,72 @@ impl Storage {
     }
 }
 
+/// How [`BucketApi::list_with`] pages, filters and sorts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListOptions {
+    pub limit: u64,
+    pub offset: u64,
+    /// Only names that contain this text.
+    pub search: Option<String>,
+    /// `"name"`, `"created_at"`, `"updated_at"` or `"last_accessed_at"`.
+    pub sort_column: String,
+    pub ascending: bool,
+}
+
+impl Default for ListOptions {
+    fn default() -> ListOptions {
+        ListOptions {
+            limit: 100,
+            offset: 0,
+            search: None,
+            sort_column: "name".to_string(),
+            ascending: true,
+        }
+    }
+}
+
+impl ListOptions {
+    pub fn limit(mut self, limit: u64) -> ListOptions {
+        self.limit = limit;
+        self
+    }
+
+    pub fn offset(mut self, offset: u64) -> ListOptions {
+        self.offset = offset;
+        self
+    }
+
+    pub fn search(mut self, text: &str) -> ListOptions {
+        self.search = Some(text.to_string());
+        self
+    }
+
+    pub fn sort_by(mut self, column: &str, ascending: bool) -> ListOptions {
+        self.sort_column = column.to_string();
+        self.ascending = ascending;
+        self
+    }
+}
+
+/// One answer of [`BucketApi::create_signed_urls`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignedUrl {
+    pub path: String,
+    /// The full URL, or `None` if this path failed.
+    pub url: Option<String>,
+    pub error: Option<String>,
+}
+
+/// A place that a client without a key may upload one file to, from
+/// [`BucketApi::create_signed_upload_url`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignedUpload {
+    /// The full URL to `PUT` the file to.
+    pub url: String,
+    pub token: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BucketApi {
     client: Client,
@@ -230,20 +296,42 @@ impl BucketApi {
         Ok(response.body)
     }
 
-    /// The files and folders directly inside `prefix` (`""` for the root).
+    fn prefixed(&self, kind: &str, path: &str) -> String {
+        format!(
+            "/storage/v1/object/{}/{}/{}",
+            kind,
+            encode_component(self.bucket.as_str()),
+            encode_path(path.trim_start_matches('/'))
+        )
+    }
+
+    /// The files and folders directly inside `prefix` (`""` for the root),
+    /// sorted by name.
     pub fn list(&self, prefix: &str, limit: u64, offset: u64) -> Result<Vec<FileObject>> {
+        let options = ListOptions::default().limit(limit).offset(offset);
+        self.list_with(prefix, &options)
+    }
+
+    /// Like [`BucketApi::list`], with a search term and another order.
+    pub fn list_with(&self, prefix: &str, options: &ListOptions) -> Result<Vec<FileObject>> {
         let path = format!(
             "/storage/v1/object/list/{}",
             encode_component(self.bucket.as_str())
         );
-        let body = Json::object()
+        let order = if options.ascending { "asc" } else { "desc" };
+        let mut body = Json::object()
             .set("prefix", prefix)
-            .set("limit", limit)
-            .set("offset", offset)
+            .set("limit", options.limit)
+            .set("offset", options.offset)
             .set(
                 "sortBy",
-                Json::object().set("column", "name").set("order", "asc"),
+                Json::object()
+                    .set("column", options.sort_column.as_str())
+                    .set("order", order),
             );
+        if let Some(search) = &options.search {
+            body = body.set("search", search.as_str());
+        }
         let request = self.client.request(Method::Post, path.as_str()).json(&body);
         let json = request.send()?.error_for_status()?.json()?;
         let mut files = Vec::new();
@@ -307,6 +395,130 @@ impl BucketApi {
             Some(signed) => Ok(format!("{}/storage/v1{}", self.client.url(), signed)),
             None => Err(Error::Json("the answer has no \"signedURL\"".to_string())),
         }
+    }
+
+    /// Copies a file within the bucket, and returns the new key.
+    pub fn copy_file(&self, from: &str, to: &str) -> Result<String> {
+        let body = Json::object()
+            .set("bucketId", self.bucket.as_str())
+            .set("sourceKey", from)
+            .set("destinationKey", to);
+        let request = self
+            .client
+            .request(Method::Post, "/storage/v1/object/copy")
+            .json(&body);
+        let json = request.send()?.error_for_status()?.json()?;
+        Ok(json
+            .str_field("Key")
+            .unwrap_or_else(|| format!("{}/{}", self.bucket, to)))
+    }
+
+    /// A file's details, such as its size, content type and timestamps.
+    pub fn file_info(&self, path: &str) -> Result<Json> {
+        let request = self
+            .client
+            .request(Method::Get, self.prefixed("info", path).as_str());
+        request.send()?.error_for_status()?.json()
+    }
+
+    /// Whether a file is there.
+    pub fn exists(&self, path: &str) -> Result<bool> {
+        let request = self
+            .client
+            .request(Method::Head, self.object_path(path).as_str());
+        let response = request.send()?;
+        if response.is_success() {
+            Ok(true)
+        } else if response.status == 400 || response.status == 404 {
+            Ok(false)
+        } else {
+            response.error_for_status()?;
+            Ok(false)
+        }
+    }
+
+    /// Signed download URLs for several files at once.
+    pub fn create_signed_urls(&self, paths: &[&str], expires_in: u64) -> Result<Vec<SignedUrl>> {
+        let target = format!(
+            "/storage/v1/object/sign/{}",
+            encode_component(self.bucket.as_str())
+        );
+        let mut list = Json::array();
+        for item in paths.iter() {
+            list = list.push(*item);
+        }
+        let body = Json::object()
+            .set("expiresIn", expires_in)
+            .set("paths", list);
+        let request = self
+            .client
+            .request(Method::Post, target.as_str())
+            .json(&body);
+        let json = request.send()?.error_for_status()?.json()?;
+        let mut out = Vec::new();
+        for item in json_array(&json)?.iter() {
+            out.push(SignedUrl {
+                path: item.str_field("path").unwrap_or_default(),
+                url: item
+                    .str_field("signedURL")
+                    .map(|signed| format!("{}/storage/v1{}", self.client.url(), signed)),
+                error: item.str_field("error"),
+            });
+        }
+        Ok(out)
+    }
+
+    /// A URL that someone without a key may upload this one file to, for two
+    /// hours, with [`BucketApi::upload_to_signed_url`].
+    pub fn create_signed_upload_url(&self, path: &str) -> Result<SignedUpload> {
+        let request = self
+            .client
+            .request(Method::Post, self.prefixed("upload/sign", path).as_str());
+        let json = request.send()?.error_for_status()?.json()?;
+        let relative = match json.str_field("url") {
+            Some(url) => url,
+            None => return Err(Error::Json("the answer has no \"url\"".to_string())),
+        };
+        let token = match json.str_field("token") {
+            Some(token) => token,
+            None => match relative.find("token=") {
+                Some(at) => relative[at + 6..]
+                    .split('&')
+                    .next()
+                    .unwrap_or("")
+                    .to_string(),
+                None => return Err(Error::Json("the answer has no token".to_string())),
+            },
+        };
+        Ok(SignedUpload {
+            url: format!("{}/storage/v1{}", self.client.url(), relative),
+            token,
+            path: path.trim_start_matches('/').to_string(),
+        })
+    }
+
+    /// Uploads to a URL from [`BucketApi::create_signed_upload_url`].
+    pub fn upload_to_signed_url(
+        &self,
+        path: &str,
+        token: &str,
+        bytes: &[u8],
+        options: &FileOptions,
+    ) -> Result<String> {
+        let target = format!(
+            "{}?token={}",
+            self.prefixed("upload/sign", path),
+            encode_component(token)
+        );
+        let mut request = self
+            .client
+            .request(Method::Put, target.as_str())
+            .bytes(bytes.to_vec(), options.content_type.as_str());
+        request.set_header("x-upsert", if options.upsert { "true" } else { "false" });
+        let json = request.send()?.error_for_status()?.json()?;
+        Ok(json
+            .str_field("Key")
+            .unwrap_or_else(|| format!("{}/{}", self.bucket, path)))
     }
 
     /// The URL of a file in a public bucket. It makes no request.

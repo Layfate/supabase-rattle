@@ -246,3 +246,241 @@ fn fails_cleanly_when_nothing_listens() {
         Err(Error::Io(_))
     ));
 }
+
+#[derive(Debug, PartialEq)]
+struct Todo {
+    id: i64,
+    title: String,
+}
+
+impl crate::FromJson for Todo {
+    fn from_json(json: &Json) -> crate::Result<Todo> {
+        Ok(Todo {
+            id: json.field("id")?,
+            title: json.field("title")?,
+        })
+    }
+}
+
+#[test]
+fn reads_typed_rows_and_maybe_single() {
+    let (url, _seen) = serve(vec![
+        json_response(
+            "200 OK",
+            "[{\"id\":1,\"title\":\"a\"},{\"id\":2,\"title\":\"b\"}]",
+        ),
+        json_response("200 OK", "[]"),
+    ]);
+    let client = Client::new(url.as_str(), "anon").unwrap();
+    let todos: Vec<Todo> = client.from("todos").select("*").execute_as().unwrap();
+    assert_eq!(
+        todos[1],
+        Todo {
+            id: 2,
+            title: "b".to_string()
+        }
+    );
+
+    let missing: Option<Todo> = client
+        .from("todos")
+        .eq("id", "99")
+        .maybe_single()
+        .execute_as()
+        .unwrap();
+    assert_eq!(missing, None);
+}
+
+#[test]
+fn counts_with_head() {
+    let head = "HTTP/1.1 200 OK\r\nContent-Range: */17\r\nContent-Length: 30\r\n\r\n";
+    let (url, seen) = serve(vec![head.to_string()]);
+    let client = Client::new(url.as_str(), "anon").unwrap();
+    let (rows, count) = client
+        .from("todos")
+        .count_exact()
+        .head()
+        .execute_with_count()
+        .unwrap();
+    assert_eq!(rows, Json::Null);
+    assert_eq!(count, Some(17));
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "HEAD /rest/v1/todos HTTP/1.1"
+    );
+}
+
+#[test]
+fn invokes_edge_functions() {
+    let (url, seen) = serve(vec![json_response("200 OK", "{\"greeting\":\"Hi Ana\"}")]);
+    let client = Client::new(url.as_str(), "anon").unwrap();
+    let reply = client
+        .functions()
+        .invoke("hello", &Json::object().set("name", "Ana"))
+        .unwrap();
+    assert_eq!(
+        reply.json().unwrap().str_field("greeting").as_deref(),
+        Some("Hi Ana")
+    );
+    let request = seen.recv().unwrap();
+    assert_eq!(request.request_line(), "POST /functions/v1/hello HTTP/1.1");
+    assert_eq!(request.body, b"{\"name\":\"Ana\"}".to_vec());
+}
+
+#[test]
+fn verifies_otps_and_exchanges_codes() {
+    let session = "{\"access_token\":\"jwt\",\"refresh_token\":\"r\",\"expires_in\":60,\"user\":{\"id\":\"u\"}}";
+    let (url, seen) = serve(vec![
+        json_response("200 OK", session),
+        json_response("200 OK", session),
+    ]);
+    let client = Client::new(url.as_str(), "anon").unwrap();
+
+    let first = client
+        .auth()
+        .verify_otp("ana@example.com", "123456", crate::OtpType::Email)
+        .unwrap();
+    assert_eq!(first.access_token, "jwt");
+    let request = seen.recv().unwrap();
+    assert_eq!(request.request_line(), "POST /auth/v1/verify HTTP/1.1");
+    assert_eq!(
+        Json::parse_bytes(request.body.as_slice()).unwrap(),
+        Json::parse("{\"email\":\"ana@example.com\",\"token\":\"123456\",\"type\":\"email\"}")
+            .unwrap()
+    );
+
+    client
+        .auth()
+        .exchange_code_for_session("code-1", "verifier-1")
+        .unwrap();
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        "POST /auth/v1/token?grant_type=pkce HTTP/1.1"
+    );
+}
+
+#[test]
+fn manages_users_as_admin() {
+    let (url, seen) = serve(vec![
+        json_response(
+            "200 OK",
+            "{\"users\":[{\"id\":\"u1\",\"email\":\"a@b.c\"}],\"aud\":\"authenticated\"}",
+        ),
+        json_response("200 OK", "{}"),
+    ]);
+    let client = Client::new(url.as_str(), "service").unwrap();
+    let admin = client.auth().admin();
+
+    let users = admin.list_users(1, 50).unwrap();
+    assert_eq!(users[0].email.as_deref(), Some("a@b.c"));
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        "GET /auth/v1/admin/users?page=1&per_page=50 HTTP/1.1"
+    );
+    assert!(request.has_header("Authorization: Bearer service"));
+
+    admin.delete_user("u1").unwrap();
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "DELETE /auth/v1/admin/users/u1 HTTP/1.1"
+    );
+}
+
+#[test]
+fn checks_storage_files() {
+    let (url, seen) = serve(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".to_string(),
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+        json_response(
+            "200 OK",
+            "{\"url\":\"/object/upload/sign/avatars/a.png?token=tok-1\"}",
+        ),
+        json_response("200 OK", "{\"Key\":\"avatars/a.png\"}"),
+        json_response(
+            "200 OK",
+            "[{\"path\":\"a.png\",\"signedURL\":\"/object/sign/avatars/a.png?token=t\",\"error\":null},\
+             {\"path\":\"gone.png\",\"signedURL\":null,\"error\":\"Either the object does not exist or you do not have access to it\"}]",
+        ),
+    ]);
+    let client = Client::new(url.as_str(), "service").unwrap();
+    let avatars = client.storage().from("avatars");
+
+    assert!(avatars.exists("a.png").unwrap());
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "HEAD /storage/v1/object/avatars/a.png HTTP/1.1"
+    );
+    assert!(!avatars.exists("nope.png").unwrap());
+    seen.recv().unwrap();
+
+    let signed = avatars.create_signed_upload_url("a.png").unwrap();
+    assert_eq!(signed.token, "tok-1");
+    assert_eq!(
+        signed.url,
+        format!(
+            "{}/storage/v1/object/upload/sign/avatars/a.png?token=tok-1",
+            url
+        )
+    );
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "POST /storage/v1/object/upload/sign/avatars/a.png HTTP/1.1"
+    );
+
+    let key = avatars
+        .upload_to_signed_url(
+            "a.png",
+            signed.token.as_str(),
+            &[9],
+            &FileOptions::new("image/png"),
+        )
+        .unwrap();
+    assert_eq!(key, "avatars/a.png");
+    assert_eq!(
+        seen.recv().unwrap().request_line(),
+        "PUT /storage/v1/object/upload/sign/avatars/a.png?token=tok-1 HTTP/1.1"
+    );
+
+    let urls = avatars
+        .create_signed_urls(&["a.png", "gone.png"], 60)
+        .unwrap();
+    assert_eq!(
+        urls[0].url.as_deref(),
+        Some(format!("{}/storage/v1/object/sign/avatars/a.png?token=t", url).as_str())
+    );
+    assert_eq!(urls[1].url, None);
+    assert!(urls[1].error.is_some());
+}
+
+#[test]
+fn refuses_responses_over_the_cap() {
+    let big = json_response("200 OK", format!("\"{}\"", "x".repeat(5000)).as_str());
+    let (url, _seen) = serve(vec![big]);
+    let options = crate::ClientOptions::default().max_response_bytes(1000);
+    let client = Client::with_options(url.as_str(), "anon", options).unwrap();
+    match client.from("todos").select("*").execute() {
+        Err(Error::Protocol(message)) => assert!(message.contains("larger than the limit")),
+        other => panic!("unexpected {:?}", other),
+    }
+}
+
+#[test]
+fn times_out_on_a_silent_server() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        thread::sleep(std::time::Duration::from_secs(5));
+        drop(stream);
+    });
+    let options = crate::ClientOptions::default().timeout_seconds(1);
+    let url = format!("http://127.0.0.1:{}", port);
+    let client = Client::with_options(url.as_str(), "anon", options).unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        client.from("todos").select("*").execute(),
+        Err(Error::Io(_))
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+}

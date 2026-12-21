@@ -45,4 +45,6 @@ pub use functions::Functions;
 pub use http::{Limits, Response};
 pub use json::{FromJson, Json, ToJson};
 pub use postgrest::QueryBuilder;
-pub use storage::{Bucket, BucketApi, FileObject, FileOptions, Storage};
+pub use storage::{
+    Bucket, BucketApi, FileObject, FileOptions, ListOptions, SignedUpload, SignedUrl, Storage,
+};
