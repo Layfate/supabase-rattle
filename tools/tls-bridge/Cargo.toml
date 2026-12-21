@@ -1,0 +1,11 @@
+[package]
+name = "tls-bridge"
+version = "0.2.0"
+edition = "2024"
+description = "A local TLS bridge for supabase-rattle: plain HTTP in on 127.0.0.1, verified TLS out to one host"
+license = "MIT"
+publish = false
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+webpki-roots = "1"

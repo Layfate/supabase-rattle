@@ -32,7 +32,10 @@ pub mod http;
 pub mod json;
 pub mod pkce;
 pub mod postgrest;
+pub mod realtime;
 pub mod storage;
+mod sync;
+pub mod transport;
 pub mod url;
 
 #[cfg(test)]
@@ -41,12 +44,14 @@ mod mock_tests;
 mod stress_tests;
 
 pub use auth::{Auth, AuthAdmin, OtpType, Session, SignUp, User};
-pub use client::{Client, ClientOptions};
-pub use error::{Error, Result};
+pub use client::{Client, ClientOptions, KeyKind, RetryPolicy, redacted};
+pub use error::{ApiError, Error, Result};
 pub use functions::Functions;
 pub use http::{Limits, Response};
 pub use json::{FromJson, Json, ToJson};
 pub use postgrest::QueryBuilder;
+pub use realtime::Realtime;
 pub use storage::{
     Bucket, BucketApi, FileObject, FileOptions, ListOptions, SignedUpload, SignedUrl, Storage,
 };
+pub use transport::{CancelToken, HttpTransport, Transport};
