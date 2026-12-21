@@ -198,3 +198,70 @@ fn json_round_trips() {
         assert_eq!(Json::parse(text.as_str()).unwrap(), value, "{}", text);
     }
 }
+
+#[test]
+fn websocket_frame_parser_never_panics() {
+    use crate::websocket::{Opcode, encode_frame, parse_frame};
+    let seeds: Vec<Vec<u8>> = vec![
+        encode_frame(Opcode::Text, b"{\"event\":\"phx_reply\"}", None),
+        encode_frame(
+            Opcode::Binary,
+            vec![7u8; 300].as_slice(),
+            Some([1, 2, 3, 4]),
+        ),
+        encode_frame(Opcode::Ping, b"", None),
+        encode_frame(Opcode::Close, &[0x03, 0xe8, b'b', b'y', b'e'], None),
+        vec![0x82, 0x7F, 0, 0, 0, 0, 0, 1, 0, 0],
+    ];
+    let mut random = Random(0x5EED_0004);
+    for _ in 0..20_000 {
+        let seed = seeds[random.below(seeds.len())].as_slice();
+        let input = if random.below(4) == 0 {
+            random_bytes(&mut random)
+        } else {
+            mutate(&mut random, seed)
+        };
+        if let Ok(Some((frame, used))) = parse_frame(input.as_slice(), 4096) {
+            assert!(used <= input.len());
+            assert!(frame.payload.len() <= 4096);
+        }
+    }
+}
+
+#[test]
+fn base64_and_jwt_decoding_never_panic() {
+    let seeds: [&[u8]; 3] = [
+        b"Zm9vYmFy",
+        b"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1LTEiLCJhYWwiOiJhYWwxIn0.c2ln",
+        b"TWFu-_+/==",
+    ];
+    let mut random = Random(0x5EED_0005);
+    for _ in 0..20_000 {
+        let seed = random.pick(&seeds);
+        let input = mutate(&mut random, seed);
+        let text = String::from_utf8_lossy(input.as_slice()).to_string();
+        if let Some(bytes) = crate::base64::decode(text.as_str()) {
+            // Whatever decodes must encode back to the same bytes.
+            assert_eq!(
+                crate::base64::decode(crate::base64::encode(bytes.as_slice()).as_str()),
+                Some(bytes)
+            );
+        }
+        let _ = crate::auth::jwt_claims(text.as_str());
+    }
+}
+
+#[test]
+fn schema_driven_code_never_panics() {
+    // Any JSON at all: the generator and the presence parser must cope.
+    let mut random = Random(0x5EED_0006);
+    for _ in 0..3_000 {
+        let value = random_value(&mut random, 5);
+        let wrapped = Json::object().set("definitions", value.clone());
+        let _ = crate::codegen::generate(&wrapped);
+        let _ = crate::realtime::parse_presence(&value);
+        let _ = crate::codegen::field_name(value.to_json_string().as_str());
+        let _ = crate::codegen::type_name(value.to_json_string().as_str());
+        let _ = crate::error::ApiError::from_body(400, "Bad", value.to_json_string().as_bytes());
+    }
+}

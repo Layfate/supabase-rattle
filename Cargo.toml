@@ -9,6 +9,8 @@ license = "MIT"
 
 [workspace]
 members = ["tools/tls-bridge"]
+# cargo-fuzz targets build on nightly in their own workspace.
+exclude = ["fuzz"]
 
 [lib]
 name = "supabase"
@@ -29,6 +31,10 @@ path = "examples/gen_types/src/main.rs"
 [[example]]
 name = "typed"
 path = "examples/typed/src/main.rs"
+
+[[example]]
+name = "bench"
+path = "examples/bench/src/main.rs"
 
 [features]
 # Only for the Bazel build: picks Rattle's std signatures (see src/sync.rs).

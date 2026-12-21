@@ -1,0 +1,71 @@
+name: Benchmarks
+
+# supabase-rattle against supabase-js and supabase-go: the same operations,
+# in the same order, against the same local stack on the same runner.
+# Results go to the run's summary and an artifact. Hosted runners are noisy,
+# so compare SDKs within one run, not across runs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Operations per measurement
+        default: "300"
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    env:
+      RUNS: ${{ github.event.inputs.runs || '300' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+      - name: Start Supabase
+        run: supabase start -x studio,logflare,vector,postgres-meta,supavisor,edge-runtime
+      - name: Export the stack's URL and key
+        run: |
+          supabase status -o json > "$RUNNER_TEMP/status.json"
+          echo "SUPABASE_URL=$(jq -r .API_URL "$RUNNER_TEMP/status.json")" >> "$GITHUB_ENV"
+          echo "SUPABASE_KEY=$(jq -r .SECRET_KEY "$RUNNER_TEMP/status.json")" >> "$GITHUB_ENV"
+      - name: supabase-rattle
+        run: cargo run --release --example bench -- "$RUNS" | tee -a "$RUNNER_TEMP/results.jsonl"
+      - name: supabase-js
+        working-directory: bench/js
+        run: |
+          npm install --no-audit --no-fund
+          node bench.mjs "$RUNS" | tee -a "$RUNNER_TEMP/results.jsonl"
+      - name: supabase-go
+        working-directory: bench/go
+        continue-on-error: true
+        run: |
+          go get github.com/supabase-community/supabase-go@latest
+          go mod tidy
+          go run . "$RUNS" | tee -a "$RUNNER_TEMP/results.jsonl"
+      - name: Summary
+        run: |
+          {
+            echo "## Benchmarks ($RUNS runs each, ms)"
+            echo
+            echo "| SDK | operation | mean | p50 | p95 |"
+            echo "|---|---|---:|---:|---:|"
+            jq -r '"| \(.sdk) | \(.op) | \(.mean_ms) | \(.p50_ms) | \(.p95_ms) |"' "$RUNNER_TEMP/results.jsonl" | sort -t'|' -k3,3 -k2,2
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: ${{ runner.temp }}/results.jsonl
