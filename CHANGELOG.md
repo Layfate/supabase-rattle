@@ -58,7 +58,7 @@ what remains before 1.0: a native Rattle build, and the proofs.
 - `VERIFICATION.md` (scope and trusted assumptions), `SECURITY.md`,
   `ARCHITECTURE.md`, `ROADMAP.md`, `COMPATIBILITY.md`, `docs/RATTLE.md`.
 - CI: coverage, integration tests, examples run against the stack;
-  workflows for releases, benchmarks against supabase-js and supabase-go,
+  workflows for releases, benchmarks against other Supabase SDKs,
   API docs on GitHub Pages, and native Rattle builds on a self-hosted
   runner.
 
