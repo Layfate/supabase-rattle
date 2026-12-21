@@ -89,5 +89,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Tags with a suffix, as v1.0.0-rc.1, are pre-releases.
           gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md \
-            $( [[ "$GITHUB_REF_NAME" == v0.* ]] && echo --prerelease )
+            $( [[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease )
