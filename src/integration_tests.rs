@@ -857,15 +857,21 @@ fn newer_database_operations_work() {
         .unwrap();
     assert_eq!(matched.as_array().unwrap().len(), 1);
 
-    // An existing row stays as it is.
-    let id = row.get("id").unwrap().clone();
-    let kept = client
-        .from("notes")
-        .upsert(Json::object().set("id", id.clone()).set("body", "changed"))
+    // An existing row stays as it is. (The id of a note can't be chosen.)
+    let versions = || client.from("versions").schema("api");
+    let kept = versions()
+        .upsert(Json::object().set("id", 1).set("name", "changed"))
         .ignore_duplicates()
         .execute()
         .unwrap();
     assert_eq!(kept, Json::array());
+    let name = versions()
+        .select("name")
+        .eq("id", "1")
+        .single()
+        .execute()
+        .unwrap();
+    assert_eq!(name.str_field("name").as_deref(), Some("one"));
 
     // Two rows match, so a limit of one stops the delete.
     let refused = client
