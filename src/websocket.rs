@@ -2,7 +2,7 @@
 //! the TLS bridge like `https://` does.
 
 use crate::error::{Error, Result};
-use crate::http::{USER_AGENT, find_header, parse_head};
+use crate::http::{USER_AGENT, find_header, is_valid_header, parse_head};
 use crate::transport::HttpTransport;
 use crate::url::Url;
 use std::io::{ErrorKind, Read, Write};
@@ -243,14 +243,13 @@ impl WebSocket {
         for pair in headers.iter() {
             let name = pair.0.as_str();
             let value = pair.1.as_str();
-            let bad = name.is_empty()
-                || name
-                    .bytes()
-                    .any(|byte| byte <= b' ' || byte == b':' || byte >= 0x7F)
-                || value.bytes().any(|byte| byte == b'\r' || byte == b'\n');
-            if !bad {
-                wire.push_str(format!("{}: {}\r\n", name, value).as_str());
+            if !is_valid_header(name, value) {
+                return Err(Error::InvalidInput(format!(
+                    "the header {:?} has a character that HTTP doesn't allow",
+                    name
+                )));
             }
+            wire.push_str(format!("{}: {}\r\n", name, value).as_str());
         }
         wire.push_str("\r\n");
         stream.write_all(wire.as_bytes())?;
@@ -342,10 +341,12 @@ impl WebSocket {
 
     /// The next message, waiting at most `wait` (`None` waits forever).
     /// `Ok(None)` means nothing came in time. Pings are answered here and
-    /// also returned, so callers can see the link is alive.
+    /// also returned, so callers can see the link is alive. A `wait` of zero
+    /// polls: it takes what has already arrived.
     pub fn read(&mut self, wait: Option<Duration>) -> Result<Option<Message>> {
         let started = Instant::now();
         let mut chunk = vec![0u8; 16 * 1024];
+        let mut has_read = false;
         loop {
             if let Some(message) = self.next_buffered()? {
                 return Ok(Some(message));
@@ -356,10 +357,10 @@ impl WebSocket {
             let remaining = match wait {
                 Some(limit) => {
                     let spent = started.elapsed();
-                    if spent >= limit {
+                    if spent >= limit && has_read {
                         return Ok(None);
                     }
-                    Some(limit - spent)
+                    Some(limit.saturating_sub(spent))
                 }
                 None => None,
             };
@@ -371,6 +372,7 @@ impl WebSocket {
                     left
                 }
             });
+            has_read = true;
             self.stream.set_read_timeout(remaining)?;
             match self.stream.read(chunk.as_mut_slice()) {
                 Ok(0) => {

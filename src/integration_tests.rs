@@ -806,3 +806,218 @@ fn typed_queries_round_trip() {
         .unwrap();
     assert_eq!(gone.len(), 2);
 }
+
+#[test]
+fn newer_database_operations_work() {
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let client = stack.admin();
+    let sum = client
+        .rpc_get("add_numbers", &Json::object().set("a", 2).set("b", 40))
+        .execute()
+        .unwrap();
+    assert_eq!(sum.as_i64(), Some(42));
+
+    let tag = unique("newer");
+    let added = client
+        .from("notes")
+        .returning_minimal()
+        .insert(
+            Json::array()
+                .push(Json::object().set("body", format!("{} one", tag)))
+                .push(Json::object().set("body", format!("{} two", tag))),
+        )
+        .execute()
+        .unwrap();
+    assert_eq!(added, Json::Null);
+
+    let like = format!("{}%", tag);
+    // Line breaks in a select, and columns that are null left out.
+    let rows = client
+        .from("notes")
+        .select("id,\n   body, meta")
+        .ilike_all_of("body", &[like.as_str(), "%ONE"])
+        .strip_nulls()
+        .execute()
+        .unwrap();
+    let row = rows.at(0).unwrap().clone();
+    assert!(rows.at(1).is_none());
+    assert!(
+        row.get("body").is_some() && row.get("meta").is_none(),
+        "{}",
+        row
+    );
+    let matched = client
+        .from("notes")
+        .select("id")
+        .matches_regex("body", format!("^{} t", tag).as_str())
+        .execute()
+        .unwrap();
+    assert_eq!(matched.as_array().unwrap().len(), 1);
+
+    // An existing row stays as it is.
+    let id = row.get("id").unwrap().clone();
+    let kept = client
+        .from("notes")
+        .upsert(Json::object().set("id", id.clone()).set("body", "changed"))
+        .ignore_duplicates()
+        .execute()
+        .unwrap();
+    assert_eq!(kept, Json::array());
+
+    // Two rows match, so a limit of one stops the delete.
+    let refused = client
+        .from("notes")
+        .delete()
+        .like("body", like.as_str())
+        .max_affected(1)
+        .execute()
+        .unwrap_err();
+    assert_eq!(refused.code(), Some("PGRST124"), "{}", refused);
+    let deleted = client
+        .from("notes")
+        .delete()
+        .like("body", like.as_str())
+        .max_affected(2)
+        .execute()
+        .unwrap();
+    assert_eq!(deleted.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn signs_in_with_a_phone_and_a_token_hash() {
+    use crate::{AuthOptions, OtpType, PhoneChannel, PhoneOtpType};
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    // The number and its code are in supabase/config.toml, so no SMS is sent.
+    let auth = stack.public().auth();
+    auth.send_phone_otp("+4712345678", PhoneChannel::Sms, &AuthOptions::new())
+        .unwrap();
+    assert!(
+        auth.verify_phone_otp("+4712345678", "000000", PhoneOtpType::Sms)
+            .is_err()
+    );
+    let session = auth
+        .verify_phone_otp("+4712345678", "123456", PhoneOtpType::Sms)
+        .unwrap();
+    assert_eq!(session.user.phone().as_deref(), Some("4712345678"));
+
+    let (email, first) = new_user(&stack.public());
+    let link = stack
+        .admin()
+        .auth()
+        .admin()
+        .generate_link("magiclink", email.as_str(), Json::object())
+        .unwrap();
+    let hash = match link.str_field("hashed_token") {
+        Some(hash) => hash,
+        None => link
+            .get("properties")
+            .and_then(|properties| properties.str_field("hashed_token"))
+            .unwrap(),
+    };
+    let session = auth
+        .verify_token_hash(hash.as_str(), OtpType::Magiclink)
+        .unwrap();
+    assert_eq!(session.user.id, first.user.id);
+
+    // Not set up here, so Auth refuses them; but it knows the endpoints.
+    for refused in [
+        auth.sign_in_with_id_token("google", "not-a-token", None, None),
+        auth.sign_in_with_web3("ethereum", "message", "0x00"),
+    ] {
+        let error = refused.unwrap_err();
+        assert!(
+            matches!(error.status(), Some(status) if (400..500).contains(&status) && status != 404 && status != 405),
+            "{}",
+            error
+        );
+    }
+}
+
+#[test]
+fn enforces_bucket_limits_and_copies_across_buckets() {
+    use crate::BucketOptions;
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let storage = stack.admin().storage();
+    let (first, second) = (unique("limited"), unique("target"));
+    let limits = BucketOptions::new()
+        .file_size_limit(10)
+        .allow_mime_type("text/plain");
+    storage.create_bucket_with(first.as_str(), &limits).unwrap();
+    storage.create_bucket(second.as_str(), false).unwrap();
+    let files = storage.from(first.as_str());
+    let text = FileOptions::new("text/plain");
+    files.upload("a.txt", b"small", &text).unwrap();
+    assert!(files.upload("b.txt", b"far too large", &text).is_err());
+    assert!(
+        files
+            .upload("c.png", b"small", &FileOptions::new("image/png"))
+            .is_err()
+    );
+
+    let key = files
+        .copy_to_bucket("a.txt", second.as_str(), "copy.txt")
+        .unwrap();
+    assert_eq!(key, format!("{}/copy.txt", second));
+    files
+        .move_to_bucket("a.txt", second.as_str(), "moved.txt")
+        .unwrap();
+    assert!(!files.exists("a.txt").unwrap());
+    let target = storage.from(second.as_str());
+    assert_eq!(target.download("moved.txt").unwrap(), b"small".to_vec());
+
+    // A signed upload that may replace the file.
+    let signed = target
+        .create_signed_upload_url_with("copy.txt", true)
+        .unwrap();
+    target
+        .upload_to_signed_url("copy.txt", signed.token.as_str(), b"new", &text)
+        .unwrap();
+    assert_eq!(target.download("copy.txt").unwrap(), b"new".to_vec());
+
+    target.remove(&["copy.txt", "moved.txt"]).unwrap();
+    storage.delete_bucket(first.as_str()).unwrap();
+    storage.delete_bucket(second.as_str()).unwrap();
+}
+
+#[test]
+fn a_channel_can_be_joined_again() {
+    use crate::{ChannelConfig, RealtimeEvent};
+    use std::time::{Duration, Instant};
+    let stack = match stack() {
+        Some(stack) => stack,
+        None => return,
+    };
+    let topic = unique("again");
+    let mut realtime = stack.admin().realtime().connect().unwrap();
+    realtime
+        .join(topic.as_str(), ChannelConfig::default())
+        .unwrap();
+    realtime
+        .join(
+            topic.as_str(),
+            ChannelConfig::default().broadcast_self(true),
+        )
+        .unwrap();
+    // The server has closed the first join by now; the second one still works.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut log = Vec::new();
+    loop {
+        assert!(Instant::now() < deadline, "no broadcast: {:?}", log);
+        realtime
+            .broadcast(topic.as_str(), "ping", Json::object())
+            .unwrap();
+        match realtime.next_event(Some(Duration::from_secs(1))).unwrap() {
+            Some(RealtimeEvent::Broadcast { event, .. }) if event == "ping" => break,
+            other => log.push(other),
+        }
+    }
+}

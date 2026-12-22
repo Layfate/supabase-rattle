@@ -46,6 +46,21 @@ enabled = true
 enable_confirmations = false
 double_confirm_changes = false
 
+# Phone sign-in needs a provider to be on, but the test number below never
+# reaches it: Auth accepts its fixed code without sending anything.
+[auth.sms]
+enable_signup = true
+enable_confirmations = true
+
+[auth.sms.twilio]
+enabled = true
+account_sid = "unused"
+message_service_sid = "unused"
+auth_token = "unused"
+
+[auth.sms.test_otp]
+4712345678 = "123456"
+
 [auth.mfa]
 max_enrolled_factors = 10
 

@@ -15,7 +15,17 @@ pub struct Url {
 }
 
 impl Url {
+    /// Splits an `http://` or `https://` URL. A `#fragment` is dropped, since
+    /// it never goes to the server.
     pub fn parse(text: &str) -> Result<Url> {
+        // A space or a line break would end the request line early, and let the
+        // rest of the URL pass as headers.
+        if text.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+            return Err(Error::InvalidUrl(format!(
+                "{:?} (it has a space or a control character)",
+                text
+            )));
+        }
         let (scheme, rest) = if let Some(rest) = text.strip_prefix("http://") {
             ("http", rest)
         } else if let Some(rest) = text.strip_prefix("https://") {
@@ -27,12 +37,14 @@ impl Url {
             )));
         };
 
-        let (authority, target) = match rest.find('/') {
-            Some(slash) => rest.split_at(slash),
-            None => match rest.find('?') {
-                Some(question) => rest.split_at(question),
-                None => (rest, ""),
-            },
+        let rest = match rest.find('#') {
+            Some(hash) => &rest[..hash],
+            None => rest,
+        };
+        // The host ends at the path or at the query, whichever is first.
+        let (authority, target) = match rest.find(['/', '?']) {
+            Some(end) => rest.split_at(end),
+            None => (rest, ""),
         };
         if authority.contains('@') {
             return Err(Error::InvalidUrl(format!(

@@ -2,7 +2,7 @@
 # without Rattle (e.g. Windows). The real build is Bazel: see BUILD.bazel.
 [package]
 name = "supabase-rattle"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "A Supabase client for Rattle: PostgREST, Auth, Storage, Edge Functions, Realtime and the Management API, with no dependencies"
 license = "MIT"
@@ -35,10 +35,5 @@ path = "examples/typed/src/main.rs"
 [[example]]
 name = "bench"
 path = "examples/bench/src/main.rs"
-
-[features]
-# Only for the Bazel build: picks Rattle's std signatures (see src/sync.rs).
-# Leave it off with cargo.
-rattle = []
 
 [dependencies]

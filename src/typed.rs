@@ -86,6 +86,19 @@ impl<T: Table> TypedQuery<T> {
         self.with(|query| query.lte(column, value))
     }
 
+    /// `IS`, for `"null"`, `"true"`, `"false"` or `"unknown"`.
+    pub fn is(self, column: &str, value: &str) -> TypedQuery<T> {
+        self.with(|query| query.is(column, value))
+    }
+
+    pub fn in_list(self, column: &str, values: &[&str]) -> TypedQuery<T> {
+        self.with(|query| query.in_list(column, values))
+    }
+
+    pub fn ilike(self, column: &str, pattern: &str) -> TypedQuery<T> {
+        self.with(|query| query.ilike(column, pattern))
+    }
+
     pub fn order(self, column: &str, ascending: bool) -> TypedQuery<T> {
         self.with(|query| query.order(column, ascending))
     }
