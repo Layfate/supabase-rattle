@@ -23,16 +23,16 @@ jobs:
     env:
       RUNS: ${{ github.event.inputs.runs || '300' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
-      - uses: supabase/setup-cli@v1
+      - uses: supabase/setup-cli@v3
         with:
           version: latest
           # Looking up the latest version without one runs into rate limits.
@@ -67,7 +67,7 @@ jobs:
             echo "|---|---|---:|---:|---:|"
             jq -r '"| \(.sdk) | \(.op) | \(.mean_ms) | \(.p50_ms) | \(.p95_ms) |"' "$RUNNER_TEMP/results.jsonl" | sort -t'|' -k3,3 -k2,2
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: benchmark-results
           path: ${{ runner.temp }}/results.jsonl
