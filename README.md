@@ -45,8 +45,10 @@ client.from("todos").insert(Json::object().set("title", "Buy milk")).execute()?;
 
 An **experimental** SDK for a research-preview language. Don't use it in production.
 
-- **Tested against real Supabase.** CI starts a local Supabase stack and runs 17 integration tests against it, with both the new `sb_publishable_` / `sb_secret_` keys and the legacy JWT keys. They cover row level security, MFA, Realtime, resumable uploads, Edge Functions and type generation. 120+ unit and mock-server tests run too, and every parser is fuzzed.
-- **Not yet compiled by Rattle.** The code is in Rattle's [Rust dialect](https://github.com/anthropics/rattle/blob/main/rattle/tests/dialect/README.md) and keeps to its rules, but CI builds it with stock Rust. Bootstrapping Rattle needs x86-64 Linux, hours and 16–32 GB of memory, which hosted CI runners don't have. See [docs/RATTLE.md](docs/RATTLE.md) to build it natively. So **no proofs have run yet**; [VERIFICATION.md](VERIFICATION.md) lists what is planned and what is assumed.
+**Who it's for:** people trying out Rattle who want a real network service to talk to, and anyone curious what a dependency-free client looks like in it. If you write ordinary Rust, JavaScript, Go or Python, use one of [Supabase's own or community SDKs](https://supabase.com/docs/reference) instead.
+
+- **Tested against real Supabase.** CI starts a local Supabase stack and runs 21 integration tests against it, with both the new `sb_publishable_` / `sb_secret_` keys and the legacy JWT keys. They cover row level security, MFA, phone sign-in, Realtime, resumable uploads, Edge Functions and type generation. 120+ unit and mock-server tests run too, and every parser is fuzzed.
+- **Not yet compiled by Rattle.** The code is in Rattle's [Rust dialect](https://github.com/anthropics/rattle/blob/main/rattle/tests/dialect/README.md) and keeps to its rules, but CI builds it with stock Rust. Bootstrapping Rattle needs x86-64 Linux, hours and 32 GB of memory, which hosted CI runners don't have. Every `std` name that the code uses has been checked against Rattle's library source, but not the types. See [docs/RATTLE.md](docs/RATTLE.md) to build it natively. So **no proofs have run yet**; [VERIFICATION.md](VERIFICATION.md) lists what is planned and what is assumed.
 - **HTTPS goes through a bridge.** Rattle's `std` has no TLS, and this SDK doesn't write its own. `https://` projects work through `tools/tls-bridge`, a small rustls proxy on 127.0.0.1. See [docs/TLS.md](docs/TLS.md). Local stacks (`http://127.0.0.1:54321`) need nothing.
 - **Linux only**, like Rattle. On Windows, use WSL.
 
@@ -62,7 +64,7 @@ bazel_dep(name = "supabase_rattle")
 git_override(
     module_name = "supabase_rattle",
     remote = "https://github.com/Layfate/supabase-rattle",
-    tag = "v0.4.0",
+    tag = "v0.5.0",
 )
 ```
 
@@ -123,7 +125,7 @@ client.from("todos")
 let sum = client.rpc("add_numbers", Json::object().set("a", 1).set("b", 2)).execute()?;
 ```
 
-Verbs: `select`, `insert`, `upsert`, `upsert_on_conflict`, `update`, `delete`, and `rpc`. Filters: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `like_any_of`, `like_all_of`, `ilike_any_of`, `is`, `is_distinct`, `in_list`, `match_columns`, `not`, `or`, `contains`, `contained_by`, `overlaps`, the range operators, `text_search`, `text_search_with`, and `filter` for anything else. Modifiers: `order`, `order_nulls`, `order_foreign`, `limit`, `limit_foreign`, `offset`, `range`, `single`, `maybe_single`, `count_exact`, `count_planned`, `count_estimated`, `head`, `returning_minimal`, `default_to_null`, `csv`, `explain`, `rollback`, `schema`, `cancel_with`.
+Verbs: `select`, `insert`, `upsert`, `upsert_on_conflict`, `update`, `delete`, `rpc`, and `rpc_get` for functions that only read. Filters: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `like_any_of`, `like_all_of`, `ilike_any_of`, `ilike_all_of`, `matches_regex`, `is`, `is_distinct`, `in_list`, `match_columns`, `not`, `or`, `or_foreign`, `contains`, `contained_by`, `overlaps`, the range operators, `text_search`, `text_search_with`, and `filter` for anything else. Modifiers: `order`, `order_nulls`, `order_foreign`, `limit`, `limit_foreign`, `offset`, `range`, `single`, `maybe_single`, `count_exact`, `count_planned`, `count_estimated`, `head`, `returning_minimal`, `ignore_duplicates`, `max_affected`, `strip_nulls`, `default_to_null`, `csv`, `explain`, `rollback`, `schema`, `cancel_with`.
 
 ### Typed queries and generated types
 
@@ -151,11 +153,19 @@ let guest = auth.sign_in_anonymously(Json::object(), None)?;
 let factor = auth.mfa().enroll_totp(token, Some("phone"), None)?;   // show factor.qr_code
 let aal2 = auth.mfa().challenge_and_verify(token, factor.id.as_str(), "123456")?;
 let url = auth.link_identity(token, "github", Some("https://app/callback"), None)?;
+
+// Codes by SMS or WhatsApp.
+auth.send_phone_otp("+4712345678", PhoneChannel::Sms, &AuthOptions::new())?;
+let session = auth.verify_phone_otp("+4712345678", "123456", PhoneOtpType::Sms)?;
+
+// Emails with a redirect, metadata, a CAPTCHA or PKCE.
+let options = AuthOptions::new().redirect_to("https://app/callback").captcha_token(answer);
+auth.send_magic_link_with("ana@example.com", &options)?;
 ```
 
-Also: `sign_up`, `refresh`, `user`, `update_user`, `sign_out_with_scope`, `reset_password_for_email`, `send_magic_link`, `verify_otp`, OAuth with PKCE (`sign_in_with_provider_pkce`, `exchange_code_for_session`), `unlink_identity`, `mfa().assurance_level`, and the admin API (`admin()`: invite, create, list, get, update, delete and soft-delete users, `generate_link`, `delete_factor`).
+Also: `sign_up`, `refresh`, `user`, `update_user`, `sign_out_with_scope`, `reset_password_for_email`, `send_magic_link`, `verify_otp`, `verify_token_hash`, `resend`, `reauthenticate`, sign-in with a phone and password, an ID token (`sign_in_with_id_token`), SAML SSO (`sign_in_with_sso`) or a wallet (`sign_in_with_web3`), OAuth with PKCE (`sign_in_with_provider_pkce`, `exchange_code_for_session`), `unlink_identity`, `mfa().assurance_level`, and the admin API (`admin()`: invite, create, list, get, update, delete and soft-delete users, `generate_link`, `delete_factor`).
 
-**Sessions that look after themselves**: `SessionManager` refreshes the token before it expires (once, under a lock, since refresh tokens rotate), saves it in a `SessionStore` (`MemoryStore`, or `FileStore` with mode 0600), tells listeners about changes, and can refresh in the background:
+**Sessions that look after themselves**: `SessionManager` refreshes the token before it expires (once, under a lock, since refresh tokens rotate), saves it in a `SessionStore` (`MemoryStore`, or `FileStore` with mode 0600), tells listeners about changes, and can refresh in the background. If the store fails, the session stays usable in memory and is saved again on the next use:
 
 ```rust
 let manager = Arc::new(SessionManager::new(client.clone(), Arc::new(FileStore::new("session.json")))?);
@@ -179,7 +189,7 @@ let thumb = TransformOptions::new().width(200).height(200).resize("cover").quali
 let url = files.public_url_with("ana/face.png", &thumb);
 ```
 
-Also buckets (`list_buckets`, `create_bucket`, …), `list_with`, `move_file`, `copy_file`, `remove`, `exists`, `file_info`, signed URLs (with transforms and download names), signed upload URLs, metadata, and resuming an upload later (`resumable_offset`, `upload_chunks`).
+Also buckets (`list_buckets`, `create_bucket`, `create_bucket_with` for size and type limits, …), `list_with`, `move_file`, `copy_file`, `move_to_bucket`, `copy_to_bucket`, `remove`, `exists`, `file_info`, signed URLs (with transforms and download names), signed upload URLs, metadata, and resuming an upload later (`resumable_offset`, `upload_chunks`).
 
 ## Edge Functions
 
@@ -216,7 +226,7 @@ loop {
 }
 ```
 
-`next_event` also sends heartbeats and reconnects with backoff, rejoining every channel. Postgres Changes start once Realtime sends a `System` event with status `ok`. `set_auth` switches channels to a refreshed token.
+`next_event` also sends heartbeats and reconnects with backoff, rejoining every channel. A channel that the server drops is joined again too, until you `leave` it. Postgres Changes start once Realtime sends a `System` event with status `ok`. `set_auth` switches channels to a refreshed token.
 
 ## Errors, retries and cancellation
 

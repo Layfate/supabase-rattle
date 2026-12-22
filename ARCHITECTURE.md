@@ -63,16 +63,19 @@ with status, code, message, details and hint, whichever the service sent.
 
 **Realtime** is synchronous: `next_event(wait)` reads the socket, sends a
 heartbeat every 25 s, treats a missed heartbeat reply as a dead link,
-reconnects with backoff (1, 2, 5, 10 s) and rejoins every channel. Events
-are queued, so `join` can wait for its reply without losing broadcasts.
+reconnects with backoff (1, 2, 5, 10 s) and rejoins every channel. A channel
+that the server refuses or drops while the link is up is joined again with
+the same backoff. Messages about an earlier join, told apart by its ref, are
+ignored. Events are queued, so `join` can wait for its reply without losing broadcasts.
 
 ## Concurrency
 
 `Client` is `Clone + Send + Sync`; clones share the pool. Rattle has
 threads, `Mutex` and atomics, so requests from several threads run in
 parallel on separate pooled connections. There is no async runtime.
-`src/sync.rs` hides the one signature difference that matters
-(`Mutex::lock` returns the guard directly in Rattle, since panics abort).
+
+`SessionManager` calls its listeners with no lock held, one change at a
+time and in order, so a listener may use the manager.
 
 ## Tests
 
@@ -80,6 +83,8 @@ parallel on separate pooled connections. There is no async runtime.
 |---|---|---|
 | Unit | beside the code | `cargo test`, `bazel test` |
 | Mock server (HTTP, WebSocket, Phoenix) | `src/mock_tests.rs` | same |
+| Regressions, one per fixed bug | `src/regression_tests.rs` | same |
+| TLS bridge, against its own TLS server | `tools/tls-bridge/src/main.rs` | `cargo test --workspace` |
 | No-panic stress (fixed seeds) | `src/stress_tests.rs` | same |
 | Integration against real Supabase | `src/integration_tests.rs`, `supabase/` | CI (`supabase start`), or `SUPABASE_INTEGRATION=1` |
 | Fuzzing | `fuzz/` | CI, nightly Rust |
