@@ -36,6 +36,13 @@ impl FromJson for User {
 }
 
 impl User {
+    /// The user's phone number, without a `+`, if they have one.
+    pub fn phone(&self) -> Option<String> {
+        self.raw
+            .str_field("phone")
+            .filter(|phone| !phone.is_empty())
+    }
+
     pub fn is_anonymous(&self) -> bool {
         self.raw
             .get("is_anonymous")
@@ -317,6 +324,138 @@ impl OtpType {
     }
 }
 
+/// How a one-time code reaches a phone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PhoneChannel {
+    Sms,
+    Whatsapp,
+}
+
+impl PhoneChannel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PhoneChannel::Sms => "sms",
+            PhoneChannel::Whatsapp => "whatsapp",
+        }
+    }
+}
+
+/// Which kind of code [`Auth::verify_phone_otp`] checks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PhoneOtpType {
+    /// From a sign-up or a sign-in, whichever channel it came by.
+    Sms,
+    /// From changing the user's phone number.
+    PhoneChange,
+}
+
+impl PhoneOtpType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PhoneOtpType::Sms => "sms",
+            PhoneOtpType::PhoneChange => "phone_change",
+        }
+    }
+}
+
+/// Which identity provider [`Auth::sign_in_with_sso`] uses.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SsoProvider {
+    /// The one that is registered for an email domain, as `"example.com"`.
+    Domain(String),
+    /// A provider's id.
+    Id(String),
+}
+
+/// Extras for the calls that send an email or make a user.
+#[derive(Clone, PartialEq, Default)]
+pub struct AuthOptions {
+    /// Where the link in the email leads. It must be on the project's list
+    /// of redirect URLs.
+    pub redirect_to: Option<String>,
+    /// Goes into a new user's `user_metadata`.
+    pub data: Option<Json>,
+    /// The answer to the CAPTCHA, if the project has one.
+    pub captcha_token: Option<String>,
+    /// Makes the link come back with a `?code=` for
+    /// [`Auth::exchange_code_for_session`], in place of tokens in the URL.
+    pub code_verifier: Option<String>,
+    /// Refuse to sign in someone who has no account yet.
+    pub existing_users_only: bool,
+}
+
+/// Hides the CAPTCHA's answer and the PKCE verifier.
+impl std::fmt::Debug for AuthOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthOptions")
+            .field("redirect_to", &self.redirect_to)
+            .field("data", &self.data)
+            .field("has_captcha_token", &self.captcha_token.is_some())
+            .field("has_code_verifier", &self.code_verifier.is_some())
+            .field("existing_users_only", &self.existing_users_only)
+            .finish()
+    }
+}
+
+impl AuthOptions {
+    pub fn new() -> AuthOptions {
+        AuthOptions::default()
+    }
+
+    pub fn redirect_to(mut self, url: &str) -> AuthOptions {
+        self.redirect_to = Some(url.to_string());
+        self
+    }
+
+    pub fn data(mut self, data: Json) -> AuthOptions {
+        self.data = Some(data);
+        self
+    }
+
+    pub fn captcha_token(mut self, token: &str) -> AuthOptions {
+        self.captcha_token = Some(token.to_string());
+        self
+    }
+
+    /// Uses PKCE. Keep `verifier` until the user comes back. See [`crate::pkce`].
+    pub fn pkce(mut self, verifier: &str) -> AuthOptions {
+        self.code_verifier = Some(verifier.to_string());
+        self
+    }
+
+    pub fn existing_users_only(mut self) -> AuthOptions {
+        self.existing_users_only = true;
+        self
+    }
+
+    /// `path`, with the redirect in its query, where Auth looks for it.
+    fn path(&self, path: &str) -> String {
+        match &self.redirect_to {
+            Some(url) => format!("{}?redirect_to={}", path, encode_component(url.as_str())),
+            None => path.to_string(),
+        }
+    }
+
+    fn add_captcha(&self, body: Json) -> Json {
+        match &self.captcha_token {
+            Some(token) => body.set(
+                "gotrue_meta_security",
+                Json::object().set("captcha_token", token.as_str()),
+            ),
+            None => body,
+        }
+    }
+
+    fn add_pkce(&self, body: Json) -> Json {
+        match &self.code_verifier {
+            Some(verifier) => body
+                .set("code_challenge", pkce::code_challenge(verifier.as_str()))
+                .set("code_challenge_method", "s256"),
+            None => body,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Auth {
     client: Client,
@@ -339,11 +478,44 @@ impl Auth {
 
     /// Like [`Auth::sign_up`], storing `data` in the user's `user_metadata`.
     pub fn sign_up_with_data(&self, email: &str, password: &str, data: Json) -> Result<SignUp> {
+        self.sign_up_with(email, password, &AuthOptions::new().data(data))
+    }
+
+    /// Like [`Auth::sign_up`], with a redirect, metadata, a CAPTCHA or PKCE.
+    pub fn sign_up_with(
+        &self,
+        email: &str,
+        password: &str,
+        options: &AuthOptions,
+    ) -> Result<SignUp> {
+        let body = Json::object().set("email", email).set("password", password);
+        self.create_user(options.add_pkce(body), options)
+    }
+
+    /// Creates a user with a phone number, as `"+4712345678"`, and a password.
+    /// If the project confirms numbers, Auth sends a code for
+    /// [`Auth::verify_phone_otp`].
+    pub fn sign_up_with_phone(
+        &self,
+        phone: &str,
+        password: &str,
+        channel: PhoneChannel,
+        options: &AuthOptions,
+    ) -> Result<SignUp> {
         let body = Json::object()
-            .set("email", email)
+            .set("phone", phone)
             .set("password", password)
-            .set("data", data);
-        let json = self.post("/auth/v1/signup", &body)?;
+            .set("channel", channel.as_str());
+        self.create_user(body, options)
+    }
+
+    fn create_user(&self, body: Json, options: &AuthOptions) -> Result<SignUp> {
+        let data = match &options.data {
+            Some(data) => data.clone(),
+            None => Json::object(),
+        };
+        let body = options.add_captcha(body.set("data", data));
+        let json = self.post(options.path("/auth/v1/signup").as_str(), &body)?;
         if json.get("access_token").is_some() {
             let session = Session::from_json(&json)?;
             Ok(SignUp {
@@ -369,6 +541,88 @@ impl Auth {
         let body = Json::object().set("email", email).set("password", password);
         let json = self.post("/auth/v1/token?grant_type=password", &body)?;
         Session::from_json(&json)
+    }
+
+    /// Like [`Auth::sign_in`], for a project with a CAPTCHA. The other options
+    /// don't apply.
+    pub fn sign_in_with(
+        &self,
+        email: &str,
+        password: &str,
+        options: &AuthOptions,
+    ) -> Result<Session> {
+        let body = Json::object().set("email", email).set("password", password);
+        let json = self.post(
+            "/auth/v1/token?grant_type=password",
+            &options.add_captcha(body),
+        )?;
+        Session::from_json(&json)
+    }
+
+    /// Signs in with a phone number and a password.
+    pub fn sign_in_with_phone(&self, phone: &str, password: &str) -> Result<Session> {
+        let body = Json::object().set("phone", phone).set("password", password);
+        let json = self.post("/auth/v1/token?grant_type=password", &body)?;
+        Session::from_json(&json)
+    }
+
+    /// Signs in with an OpenID Connect ID token that the app got by itself, as
+    /// from Google's or Apple's own sign-in. `nonce` is the one that the token
+    /// was asked for with, and `access_token` the provider's, if its ID token
+    /// has an `at_hash`.
+    pub fn sign_in_with_id_token(
+        &self,
+        provider: &str,
+        id_token: &str,
+        access_token: Option<&str>,
+        nonce: Option<&str>,
+    ) -> Result<Session> {
+        let mut body = Json::object()
+            .set("provider", provider)
+            .set("id_token", id_token);
+        if let Some(access_token) = access_token {
+            body = body.set("access_token", access_token);
+        }
+        if let Some(nonce) = nonce {
+            body = body.set("nonce", nonce);
+        }
+        let json = self.post("/auth/v1/token?grant_type=id_token", &body)?;
+        Session::from_json(&json)
+    }
+
+    /// Signs in with a message that the user's wallet has signed. `chain` is
+    /// `"ethereum"` (the signature in hex) or `"solana"` (in base64url).
+    pub fn sign_in_with_web3(
+        &self,
+        chain: &str,
+        message: &str,
+        signature: &str,
+    ) -> Result<Session> {
+        let body = Json::object()
+            .set("chain", chain)
+            .set("message", message)
+            .set("signature", signature);
+        let json = self.post("/auth/v1/token?grant_type=web3", &body)?;
+        Session::from_json(&json)
+    }
+
+    /// The URL to send a user to, to sign in with their company's SAML
+    /// identity provider. Uses the options' redirect, CAPTCHA and PKCE.
+    pub fn sign_in_with_sso(
+        &self,
+        provider: &SsoProvider,
+        options: &AuthOptions,
+    ) -> Result<String> {
+        let mut body = Json::object().set("skip_http_redirect", true);
+        body = match provider {
+            SsoProvider::Domain(domain) => body.set("domain", domain.as_str()),
+            SsoProvider::Id(id) => body.set("provider_id", id.as_str()),
+        };
+        if let Some(url) = &options.redirect_to {
+            body = body.set("redirect_to", url.as_str());
+        }
+        let body = options.add_captcha(options.add_pkce(body));
+        self.post("/auth/v1/sso", &body)?.field("url")
     }
 
     /// Trades a refresh token for a new session.
@@ -477,15 +731,118 @@ impl Auth {
 
     /// Emails the user a link to reset their password.
     pub fn reset_password_for_email(&self, email: &str) -> Result<()> {
-        self.post("/auth/v1/recover", &Json::object().set("email", email))?;
+        self.reset_password_for_email_with(email, &AuthOptions::new())
+    }
+
+    /// Like [`Auth::reset_password_for_email`], with a redirect, a CAPTCHA or PKCE.
+    pub fn reset_password_for_email_with(&self, email: &str, options: &AuthOptions) -> Result<()> {
+        let body = options.add_pkce(Json::object().set("email", email));
+        self.post(
+            options.path("/auth/v1/recover").as_str(),
+            &options.add_captcha(body),
+        )?;
         Ok(())
     }
 
     /// Emails the user a magic link to sign in with, creating them if needed.
     pub fn send_magic_link(&self, email: &str) -> Result<()> {
-        let body = Json::object().set("email", email).set("create_user", true);
-        self.post("/auth/v1/otp", &body)?;
+        self.send_magic_link_with(email, &AuthOptions::new())
+    }
+
+    /// Like [`Auth::send_magic_link`], with any [`AuthOptions`].
+    pub fn send_magic_link_with(&self, email: &str, options: &AuthOptions) -> Result<()> {
+        let body = options.add_pkce(Json::object().set("email", email));
+        self.send_otp(body, options)
+    }
+
+    /// Sends a one-time code to a phone, creating the user if needed. Check it
+    /// with [`Auth::verify_phone_otp`].
+    pub fn send_phone_otp(
+        &self,
+        phone: &str,
+        channel: PhoneChannel,
+        options: &AuthOptions,
+    ) -> Result<()> {
+        let body = Json::object()
+            .set("phone", phone)
+            .set("channel", channel.as_str());
+        self.send_otp(body, options)
+    }
+
+    fn send_otp(&self, body: Json, options: &AuthOptions) -> Result<()> {
+        let mut body = body.set("create_user", !options.existing_users_only);
+        if let Some(data) = &options.data {
+            body = body.set("data", data.clone());
+        }
+        self.post(
+            options.path("/auth/v1/otp").as_str(),
+            &options.add_captcha(body),
+        )?;
         Ok(())
+    }
+
+    /// Sends the email of a sign-up or an email change again: `kind` is
+    /// [`OtpType::Signup`] or [`OtpType::EmailChange`].
+    pub fn resend(&self, email: &str, kind: OtpType, options: &AuthOptions) -> Result<()> {
+        let body = Json::object()
+            .set("email", email)
+            .set("type", kind.as_str());
+        let body = options.add_pkce(body);
+        self.post(
+            options.path("/auth/v1/resend").as_str(),
+            &options.add_captcha(body),
+        )?;
+        Ok(())
+    }
+
+    /// Sends the code of a phone sign-up or a phone change again.
+    pub fn resend_to_phone(
+        &self,
+        phone: &str,
+        kind: PhoneOtpType,
+        options: &AuthOptions,
+    ) -> Result<()> {
+        let body = Json::object()
+            .set("phone", phone)
+            .set("type", kind.as_str());
+        self.post("/auth/v1/resend", &options.add_captcha(body))?;
+        Ok(())
+    }
+
+    /// Sends the signed-in user a code that proves it is still them. Pass it
+    /// to [`Auth::update_user`] as `nonce` along with a new `password`, if the
+    /// project asks for that.
+    pub fn reauthenticate(&self, access_token: &str) -> Result<()> {
+        let request = self
+            .client
+            .request_as(Method::Get, "/auth/v1/reauthenticate", access_token);
+        self.client.execute(request)?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Checks a code that was sent to a phone, and signs the user in.
+    pub fn verify_phone_otp(
+        &self,
+        phone: &str,
+        token: &str,
+        kind: PhoneOtpType,
+    ) -> Result<Session> {
+        let body = Json::object()
+            .set("phone", phone)
+            .set("token", token)
+            .set("type", kind.as_str());
+        let json = self.post("/auth/v1/verify", &body)?;
+        Session::from_json(&json)
+    }
+
+    /// Checks the `token_hash` from a link in your own email template, or from
+    /// [`AuthAdmin::generate_link`], and signs the user in.
+    pub fn verify_token_hash(&self, token_hash: &str, kind: OtpType) -> Result<Session> {
+        let body = Json::object()
+            .set("token_hash", token_hash)
+            .set("type", kind.as_str());
+        let json = self.post("/auth/v1/verify", &body)?;
+        Session::from_json(&json)
     }
 
     /// Checks a one-time code that was emailed to the user, and signs them in.
@@ -761,7 +1118,8 @@ impl AuthAdmin {
         Ok(())
     }
 
-    /// Marks the user deleted but keeps their row, so it can be restored.
+    /// Deletes the user but keeps a row with a hash of their id, so other tables
+    /// can still refer to it. It can't be undone.
     pub fn soft_delete_user(&self, id: &str) -> Result<()> {
         let body = Json::object().set("should_soft_delete", true);
         self.call(

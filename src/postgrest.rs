@@ -34,26 +34,73 @@ pub struct QueryBuilder {
     csv: bool,
     accept: Option<String>,
     cancel: Option<CancelToken>,
+    /// Return no rows from a write.
+    minimal: bool,
+    strip_nulls: bool,
+}
+
+/// `columns` with the spaces outside double quotes left out, so a long
+/// `select` can be written over several lines.
+fn without_spaces(columns: &str) -> String {
+    let mut out = String::new();
+    let mut quoted = false;
+    for character in columns.chars() {
+        if character == '"' {
+            quoted = !quoted;
+        }
+        if quoted || !character.is_whitespace() {
+            out.push(character);
+        }
+    }
+    out
+}
+
+/// A function's argument as PostgREST reads it from a query string. `None`
+/// for `null`, which leaves the argument out.
+fn query_argument(value: &Json) -> Option<String> {
+    match value {
+        Json::Null => None,
+        Json::String(text) => Some(text.clone()),
+        Json::Array(items) => {
+            let scalars = items
+                .iter()
+                .all(|item| !matches!(item, Json::Array(_) | Json::Object(_)));
+            if !scalars {
+                return Some(value.to_json_string());
+            }
+            let parts: Vec<String> = items
+                .iter()
+                .map(|item| match item {
+                    Json::String(text) => array_element(text.as_str()),
+                    other => other.to_json_string(),
+                })
+                .collect();
+            Some(format!("{{{}}}", parts.join(",")))
+        }
+        other => Some(other.to_json_string()),
+    }
+}
+
+/// An element of a Postgres array literal, in quotes.
+fn array_element(text: &str) -> String {
+    let mut out = String::from("\"");
+    for character in text.chars() {
+        if character == '"' || character == '\\' {
+            out.push('\\');
+        }
+        out.push(character);
+    }
+    out.push('"');
+    out
 }
 
 /// `{"a*","b*"}`: a PostgREST list of patterns, quoted.
 fn pattern_list(patterns: &[&str]) -> String {
-    let mut out = String::from("{");
-    for (index, pattern) in patterns.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        for character in pattern.chars() {
-            if character == '"' || character == '\\' {
-                out.push('\\');
-            }
-            out.push(character);
-        }
-        out.push('"');
-    }
-    out.push('}');
-    out
+    let quoted: Vec<String> = patterns
+        .iter()
+        .map(|pattern| array_element(*pattern))
+        .collect();
+    format!("{{{}}}", quoted.join(","))
 }
 
 impl QueryBuilder {
@@ -73,6 +120,8 @@ impl QueryBuilder {
             csv: false,
             accept: None,
             cancel: None,
+            minimal: false,
+            strip_nulls: false,
         }
     }
 
@@ -81,6 +130,20 @@ impl QueryBuilder {
         builder.path = format!("rpc/{}", encode_component(function));
         builder.method = Method::Post;
         builder.body = Some(params);
+        builder
+    }
+
+    /// A call that only reads, as a `GET` with its arguments in the URL.
+    pub(crate) fn rpc_get(client: Client, function: &str, params: &Json) -> QueryBuilder {
+        let mut builder = QueryBuilder::table(client, function);
+        builder.path = format!("rpc/{}", encode_component(function));
+        if let Some(pairs) = params.as_object() {
+            for pair in pairs.iter() {
+                if let Some(value) = query_argument(&pair.1) {
+                    builder.query.push((pair.0.clone(), value));
+                }
+            }
+        }
         builder
     }
 
@@ -123,8 +186,9 @@ impl QueryBuilder {
 
     /// Which columns to return, as `"*"` or `"id,title,author(name)"`. After an
     /// insert, update, upsert or delete it picks the columns of the returned rows.
+    /// Spaces and line breaks are left out, but for those in double quotes.
     pub fn select(mut self, columns: &str) -> QueryBuilder {
-        self.set_query("select", columns.to_string());
+        self.set_query("select", without_spaces(columns));
         self
     }
 
@@ -152,6 +216,14 @@ impl QueryBuilder {
     pub fn upsert_on_conflict(mut self, rows: Json, columns: &str) -> QueryBuilder {
         self.set_query("on_conflict", columns.to_string());
         self.upsert(rows)
+    }
+
+    /// After [`QueryBuilder::upsert`]: leaves rows that already exist as they
+    /// are, instead of updating them. Only the inserted rows are returned.
+    pub fn ignore_duplicates(mut self) -> QueryBuilder {
+        self.prefer.retain(|each| !each.starts_with("resolution="));
+        self.prefer.push("resolution=ignore-duplicates".to_string());
+        self
     }
 
     /// Updates the rows that the filters select. Add a filter, or every row changes.
@@ -250,6 +322,12 @@ impl QueryBuilder {
         self.add_query("or", format!("({})", filters))
     }
 
+    /// Like [`QueryBuilder::or`], on the columns of an embedded table.
+    pub fn or_foreign(self, table: &str, filters: &str) -> QueryBuilder {
+        let key = format!("{}.or", table);
+        self.add_query(key.as_str(), format!("({})", filters))
+    }
+
     /// Array or JSON column contains these values, as `contains("tags", "{a,b}")`.
     pub fn contains(self, column: &str, value: &str) -> QueryBuilder {
         self.filter(column, "cs", value)
@@ -285,6 +363,21 @@ impl QueryBuilder {
     pub fn ilike_any_of(self, column: &str, patterns: &[&str]) -> QueryBuilder {
         let list = pattern_list(patterns);
         self.filter(column, "ilike(any)", list.as_str())
+    }
+
+    pub fn ilike_all_of(self, column: &str, patterns: &[&str]) -> QueryBuilder {
+        let list = pattern_list(patterns);
+        self.filter(column, "ilike(all)", list.as_str())
+    }
+
+    /// `column` matches a POSIX regular expression (`~`).
+    pub fn matches_regex(self, column: &str, pattern: &str) -> QueryBuilder {
+        self.filter(column, "match", pattern)
+    }
+
+    /// Like [`QueryBuilder::matches_regex`], in any case (`~*`).
+    pub fn matches_regex_any_case(self, column: &str, pattern: &str) -> QueryBuilder {
+        self.filter(column, "imatch", pattern)
     }
 
     /// `IS DISTINCT FROM`: like `neq`, but `null` counts as a value.
@@ -427,14 +520,27 @@ impl QueryBuilder {
         self
     }
 
-    /// After an insert, update, upsert or delete, return nothing instead of
-    /// the changed rows. That is faster, and needs no `SELECT` permission.
+    /// For an insert, update, upsert or delete: return nothing instead of the
+    /// changed rows. That is faster, and needs no `SELECT` permission.
     pub fn returning_minimal(mut self) -> QueryBuilder {
-        for each in self.prefer.iter_mut() {
-            if each.as_str() == "return=representation" {
-                *each = "return=minimal".to_string();
-            }
-        }
+        self.minimal = true;
+        self
+    }
+
+    /// Leaves columns that are `null` out of the returned rows, for smaller
+    /// responses. Not with [`QueryBuilder::csv`].
+    pub fn strip_nulls(mut self) -> QueryBuilder {
+        self.strip_nulls = true;
+        self
+    }
+
+    /// Makes an update or a delete fail, and change nothing, if it would
+    /// change more than `rows` rows. Needs PostgREST 13.
+    pub fn max_affected(mut self, rows: u64) -> QueryBuilder {
+        self.prefer
+            .retain(|each| each != "handling=strict" && !each.starts_with("max-affected="));
+        self.prefer.push("handling=strict".to_string());
+        self.prefer.push(format!("max-affected={}", rows));
         self
     }
 
@@ -518,6 +624,13 @@ impl QueryBuilder {
         let mut request = self.client.request(self.method, path.as_str());
 
         let mut prefer = self.prefer.clone();
+        if self.minimal {
+            for each in prefer.iter_mut() {
+                if each.as_str() == "return=representation" {
+                    *each = "return=minimal".to_string();
+                }
+            }
+        }
         if self.counted {
             prefer.push(format!("count={}", self.count_kind));
         }
@@ -526,10 +639,14 @@ impl QueryBuilder {
         }
         if let Some(accept) = &self.accept {
             request.set_header("Accept", accept.as_str());
+        } else if self.single && self.strip_nulls {
+            request.set_header("Accept", "application/vnd.pgrst.object+json;nulls=stripped");
         } else if self.single {
             request.set_header("Accept", "application/vnd.pgrst.object+json");
         } else if self.csv {
             request.set_header("Accept", "text/csv");
+        } else if self.strip_nulls {
+            request.set_header("Accept", "application/vnd.pgrst.array+json;nulls=stripped");
         }
         let schema = match &self.schema {
             Some(schema) => Some(schema.clone()),
@@ -706,6 +823,103 @@ mod tests {
         assert_eq!(
             request.header_value("Accept"),
             Some("application/vnd.pgrst.plan+json; options=analyze")
+        );
+    }
+
+    #[test]
+    fn builds_the_newer_operations() {
+        // Spaces go, but not the ones in a quoted name.
+        let request = client()
+            .from("posts")
+            .select("id,\n  title,  author:users(\"full name\")")
+            .or_foreign("author", "age.lt.18,age.gt.65")
+            .ilike_all_of("title", &["%a%", "%b%"])
+            .matches_regex("slug", "^a+$")
+            .matches_regex_any_case("slug", "z$")
+            .strip_nulls()
+            .build();
+        assert_eq!(
+            request.url,
+            format!(
+                "http://localhost:54321/rest/v1/posts?{}",
+                query_string(
+                    &[
+                        ("select", "id,title,author:users(\"full name\")"),
+                        ("author.or", "(age.lt.18,age.gt.65)"),
+                        ("title", "ilike(all).{\"%a%\",\"%b%\"}"),
+                        ("slug", "match.^a+$"),
+                        ("slug", "imatch.z$"),
+                    ]
+                    .map(|pair| (pair.0.to_string(), pair.1.to_string()))
+                )
+            )
+        );
+        assert_eq!(
+            request.header_value("Accept"),
+            Some("application/vnd.pgrst.array+json;nulls=stripped")
+        );
+
+        let row = Json::object().set("id", 1);
+        let request = client()
+            .from("posts")
+            .upsert(row.clone())
+            .ignore_duplicates()
+            .build();
+        assert_eq!(
+            request.header_value("Prefer"),
+            Some("return=representation,resolution=ignore-duplicates")
+        );
+        // In either order.
+        let request = client()
+            .from("posts")
+            .returning_minimal()
+            .insert(row)
+            .build();
+        assert_eq!(request.header_value("Prefer"), Some("return=minimal"));
+        let request = client()
+            .from("posts")
+            .delete()
+            .eq("id", "1")
+            .max_affected(5)
+            .max_affected(1)
+            .build();
+        assert_eq!(
+            request.header_value("Prefer"),
+            Some("return=representation,handling=strict,max-affected=1")
+        );
+    }
+
+    #[test]
+    fn calls_read_only_functions_with_get() {
+        let request = client()
+            .rpc_get(
+                "search",
+                &Json::object()
+                    .set("term", "a b")
+                    .set("limit", 5)
+                    .set("skip", Json::Null)
+                    .set("tags", Json::array().push("x\"y").push("line\nbreak"))
+                    .set("ids", Json::array().push(1).push(2))
+                    .set("options", Json::object().set("deep", true)),
+            )
+            .build();
+        assert_eq!(request.method, Method::Get);
+        assert!(request.body.is_empty());
+        assert_eq!(
+            request.url,
+            format!(
+                "http://localhost:54321/rest/v1/rpc/search?{}",
+                query_string(
+                    &[
+                        ("term", "a b"),
+                        ("limit", "5"),
+                        ("tags", "{\"x\\\"y\",\"line\nbreak\"}"),
+                        ("ids", "{1,2}"),
+                        ("options", "{\"deep\":true}"),
+                    ]
+                    .map(|pair| (pair.0.to_string(), pair.1.to_string()))
+                )
+            )
         );
     }
 

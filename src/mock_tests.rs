@@ -9,17 +9,17 @@ use std::sync::mpsc;
 use std::thread;
 
 /// What the server saw of one request.
-struct Seen {
-    head: String,
-    body: Vec<u8>,
+pub(crate) struct Seen {
+    pub(crate) head: String,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Seen {
-    fn request_line(&self) -> &str {
+    pub(crate) fn request_line(&self) -> &str {
         self.head.as_str().lines().next().unwrap_or("")
     }
 
-    fn has_header(&self, line: &str) -> bool {
+    pub(crate) fn has_header(&self, line: &str) -> bool {
         self.head
             .as_str()
             .lines()
@@ -47,7 +47,7 @@ fn content_length(head: &str) -> usize {
 
 /// Starts a server that answers each connection with the next response, then
 /// stops. Returns the client's base URL and the requests as they arrive.
-fn serve(responses: Vec<String>) -> (String, mpsc::Receiver<Seen>) {
+pub(crate) fn serve(responses: Vec<String>) -> (String, mpsc::Receiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (sender, receiver) = mpsc::channel();
@@ -94,7 +94,7 @@ fn serve(responses: Vec<String>) -> (String, mpsc::Receiver<Seen>) {
     (format!("http://127.0.0.1:{}", port), receiver)
 }
 
-fn json_response(status: &str, body: &str) -> String {
+pub(crate) fn json_response(status: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         status,
@@ -625,7 +625,7 @@ fn fake_jwt(claims: &str) -> String {
     )
 }
 
-fn session_json(token: &str, refresh: &str, expires_at: u64) -> String {
+pub(crate) fn session_json(token: &str, refresh: &str, expires_at: u64) -> String {
     format!(
         "{{\"access_token\":\"{}\",\"refresh_token\":\"{}\",\"token_type\":\"bearer\",\
          \"expires_in\":3600,\"expires_at\":{},\"user\":{{\"id\":\"u-1\",\"is_anonymous\":true}}}}",
@@ -802,9 +802,9 @@ impl LoadToken for crate::MemoryStore {
 /// A mock Realtime server on one WebSocket connection per entry in
 /// `sessions`. Each session answers joins and heartbeats, sends its scripted
 /// messages after the first join, and closes the socket if `drop_after` says.
-struct MockRealtime {
+pub(crate) struct MockRealtime {
     url: String,
-    received: mpsc::Receiver<Json>,
+    pub(crate) received: mpsc::Receiver<Json>,
 }
 
 fn ws_server_accept(stream: &mut std::net::TcpStream) -> String {
@@ -859,7 +859,7 @@ fn ws_server_read(stream: &mut std::net::TcpStream, raw: &mut Vec<u8>) -> Option
     }
 }
 
-fn mock_realtime(sessions: Vec<(Vec<String>, bool)>) -> MockRealtime {
+pub(crate) fn mock_realtime(sessions: Vec<(Vec<String>, bool)>) -> MockRealtime {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (sender, received) = mpsc::channel();
@@ -877,7 +877,9 @@ fn mock_realtime(sessions: Vec<(Vec<String>, bool)>) -> MockRealtime {
                 let event = message.str_field("event").unwrap_or_default();
                 let reference = message.str_field("ref").unwrap_or_default();
                 sender.send(message.clone()).unwrap();
-                if event == "phx_join" || event == "heartbeat" {
+                // A channel of this name never hears back.
+                let is_ignored = topic == "realtime:silent";
+                if (event == "phx_join" && !is_ignored) || event == "heartbeat" {
                     let reply = Json::object()
                         .set("topic", topic.as_str())
                         .set("event", "phx_reply")
@@ -906,6 +908,21 @@ fn mock_realtime(sessions: Vec<(Vec<String>, bool)>) -> MockRealtime {
         url: format!("http://127.0.0.1:{}", port),
         received,
     }
+}
+
+/// A client for the mock, with the key it expects.
+pub(crate) fn ws_client(mock: &MockRealtime) -> Client {
+    Client::new(mock.url.as_str(), "sb_publishable_abc").unwrap()
+}
+
+/// A message from the server, for a mock's script.
+pub(crate) fn ws_message(topic: &str, event: &str, payload: Json) -> String {
+    Json::object()
+        .set("topic", format!("realtime:{}", topic))
+        .set("event", event)
+        .set("payload", payload)
+        .set("ref", Json::Null)
+        .to_json_string()
 }
 
 #[test]
@@ -1209,4 +1226,249 @@ fn broadcasts_over_http() {
         String::from_utf8_lossy(&request.body),
         "{\"messages\":[{\"topic\":\"room\",\"event\":\"ping\",\"payload\":{\"n\":1},\"private\":false}]}"
     );
+}
+
+fn body_of(request: &Seen) -> Json {
+    Json::parse_bytes(request.body.as_slice()).unwrap()
+}
+
+#[test]
+fn signs_in_every_other_way() {
+    use crate::{AuthOptions, OtpType, PhoneChannel, PhoneOtpType, SsoProvider};
+    let session = session_json("jwt", "r", 4_000_000_000);
+    let answer = json_response("200 OK", session.as_str());
+    let empty = json_response("200 OK", "{}");
+    let (url, seen) = serve(vec![
+        answer.clone(), // phone sign-up
+        answer.clone(), // phone and password
+        empty.clone(),  // phone code
+        answer.clone(), // checking it
+        answer.clone(), // token hash
+        answer.clone(), // ID token
+        answer.clone(), // web3
+        json_response("200 OK", "{\"url\":\"https://idp.example.com/saml\"}"),
+        empty.clone(), // resend
+        empty.clone(), // resend to a phone
+        empty,         // reauthenticate
+        answer,        // password with a CAPTCHA
+    ]);
+    let auth = Client::new(url.as_str(), "anon").unwrap().auth();
+    let none = AuthOptions::new();
+    let expect = |line: &str, body: &str| {
+        let request = seen.recv().unwrap();
+        assert_eq!(request.request_line(), format!("{} HTTP/1.1", line));
+        if body.is_empty() {
+            assert!(request.body.is_empty());
+        } else {
+            assert_eq!(body_of(&request), Json::parse(body).unwrap(), "{}", line);
+        }
+        request
+    };
+
+    auth.sign_up_with_phone("+471", "pw", PhoneChannel::Whatsapp, &none)
+        .unwrap()
+        .session
+        .unwrap();
+    expect(
+        "POST /auth/v1/signup",
+        "{\"phone\":\"+471\",\"password\":\"pw\",\"channel\":\"whatsapp\",\"data\":{}}",
+    );
+    auth.sign_in_with_phone("+471", "pw").unwrap();
+    expect(
+        "POST /auth/v1/token?grant_type=password",
+        "{\"phone\":\"+471\",\"password\":\"pw\"}",
+    );
+    auth.send_phone_otp(
+        "+471",
+        PhoneChannel::Sms,
+        &none.clone().existing_users_only(),
+    )
+    .unwrap();
+    expect(
+        "POST /auth/v1/otp",
+        "{\"phone\":\"+471\",\"channel\":\"sms\",\"create_user\":false}",
+    );
+    auth.verify_phone_otp("+471", "123456", PhoneOtpType::Sms)
+        .unwrap();
+    expect(
+        "POST /auth/v1/verify",
+        "{\"phone\":\"+471\",\"token\":\"123456\",\"type\":\"sms\"}",
+    );
+    auth.verify_token_hash("h", OtpType::Recovery).unwrap();
+    expect(
+        "POST /auth/v1/verify",
+        "{\"token_hash\":\"h\",\"type\":\"recovery\"}",
+    );
+    auth.sign_in_with_id_token("google", "id", Some("at"), Some("n"))
+        .unwrap();
+    expect(
+        "POST /auth/v1/token?grant_type=id_token",
+        "{\"provider\":\"google\",\"id_token\":\"id\",\"access_token\":\"at\",\"nonce\":\"n\"}",
+    );
+    auth.sign_in_with_web3("ethereum", "msg", "0xsig").unwrap();
+    expect(
+        "POST /auth/v1/token?grant_type=web3",
+        "{\"chain\":\"ethereum\",\"message\":\"msg\",\"signature\":\"0xsig\"}",
+    );
+    let target = auth
+        .sign_in_with_sso(
+            &SsoProvider::Domain("example.com".to_string()),
+            &none.clone().redirect_to("https://app/cb"),
+        )
+        .unwrap();
+    assert_eq!(target, "https://idp.example.com/saml");
+    expect(
+        "POST /auth/v1/sso",
+        "{\"skip_http_redirect\":true,\"domain\":\"example.com\",\"redirect_to\":\"https://app/cb\"}",
+    );
+    auth.resend(
+        "a@b.c",
+        OtpType::Signup,
+        &none.clone().redirect_to("https://app/?a=1"),
+    )
+    .unwrap();
+    expect(
+        "POST /auth/v1/resend?redirect_to=https%3A%2F%2Fapp%2F%3Fa%3D1",
+        "{\"email\":\"a@b.c\",\"type\":\"signup\"}",
+    );
+    auth.resend_to_phone("+471", PhoneOtpType::PhoneChange, &none)
+        .unwrap();
+    expect(
+        "POST /auth/v1/resend",
+        "{\"phone\":\"+471\",\"type\":\"phone_change\"}",
+    );
+    auth.reauthenticate("user-token").unwrap();
+    let request = expect("GET /auth/v1/reauthenticate", "");
+    assert!(request.has_header("Authorization: Bearer user-token"));
+    auth.sign_in_with("a@b.c", "pw", &none.captcha_token("c"))
+        .unwrap();
+    expect(
+        "POST /auth/v1/token?grant_type=password",
+        "{\"email\":\"a@b.c\",\"password\":\"pw\",\"gotrue_meta_security\":{\"captcha_token\":\"c\"}}",
+    );
+}
+
+#[test]
+fn emails_carry_redirects_captchas_and_pkce() {
+    use crate::AuthOptions;
+    let empty = json_response("200 OK", "{}");
+    let (url, seen) = serve(vec![
+        empty.clone(),
+        empty,
+        json_response(
+            "200 OK",
+            "{\"id\":\"u\",\"email\":\"a@b.c\",\"phone\":\"\"}",
+        ),
+    ]);
+    let auth = Client::new(url.as_str(), "anon").unwrap().auth();
+    // The example of RFC 7636.
+    let options = AuthOptions::new()
+        .redirect_to("https://app/cb")
+        .captcha_token("c")
+        .pkce("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    let shared = "\"code_challenge\":\"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\",\"code_challenge_method\":\"s256\"";
+    let captcha = "\"gotrue_meta_security\":{\"captcha_token\":\"c\"}";
+    let redirect = "?redirect_to=https%3A%2F%2Fapp%2Fcb HTTP/1.1";
+    assert!(!format!("{:?}", options).contains("dBjf"));
+
+    auth.send_magic_link_with("a@b.c", &options).unwrap();
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        format!("POST /auth/v1/otp{}", redirect)
+    );
+    assert_eq!(
+        body_of(&request).to_json_string(),
+        format!(
+            "{{\"email\":\"a@b.c\",{},\"create_user\":true,{}}}",
+            shared, captcha
+        )
+    );
+    auth.reset_password_for_email_with("a@b.c", &options)
+        .unwrap();
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        format!("POST /auth/v1/recover{}", redirect)
+    );
+    assert_eq!(
+        body_of(&request).to_json_string(),
+        format!("{{\"email\":\"a@b.c\",{},{}}}", shared, captcha)
+    );
+    let signed_up = auth
+        .sign_up_with(
+            "a@b.c",
+            "pw",
+            &options.data(Json::object().set("nickname", "ana")),
+        )
+        .unwrap();
+    assert!(signed_up.session.is_none());
+    assert_eq!(signed_up.user.phone(), None);
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        format!("POST /auth/v1/signup{}", redirect)
+    );
+    assert_eq!(
+        body_of(&request).to_json_string(),
+        format!(
+            "{{\"email\":\"a@b.c\",\"password\":\"pw\",{},\"data\":{{\"nickname\":\"ana\"}},{}}}",
+            shared, captcha
+        )
+    );
+}
+
+#[test]
+fn limits_buckets_and_moves_between_them() {
+    use crate::BucketOptions;
+    let (url, seen) = serve(vec![
+        json_response("200 OK", "{\"name\":\"a\"}"),
+        json_response("200 OK", "{\"message\":\"Successfully updated\"}"),
+        json_response("200 OK", "{\"Key\":\"b/y\"}"),
+        json_response("200 OK", "{\"message\":\"Successfully moved\"}"),
+        json_response("200 OK", "{\"url\":\"/object/upload/sign/a/x?token=t\"}"),
+    ]);
+    let storage = Client::new(url.as_str(), "service").unwrap().storage();
+    storage
+        .create_bucket_with(
+            "a",
+            &BucketOptions::new()
+                .public(true)
+                .file_size_limit(1024)
+                .allow_mime_type("image/*"),
+        )
+        .unwrap();
+    assert_eq!(
+        body_of(&seen.recv().unwrap()).to_json_string(),
+        "{\"id\":\"a\",\"name\":\"a\",\"public\":true,\"file_size_limit\":1024,\"allowed_mime_types\":[\"image/*\"]}"
+    );
+    storage
+        .update_bucket_with("a", &BucketOptions::new())
+        .unwrap();
+    let request = seen.recv().unwrap();
+    assert_eq!(request.request_line(), "PUT /storage/v1/bucket/a HTTP/1.1");
+    assert_eq!(
+        body_of(&request).to_json_string(),
+        "{\"id\":\"a\",\"name\":\"a\",\"public\":false,\"file_size_limit\":null,\"allowed_mime_types\":null}"
+    );
+
+    let files = storage.from("a");
+    assert_eq!(files.copy_to_bucket("x", "b", "y").unwrap(), "b/y");
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        "POST /storage/v1/object/copy HTTP/1.1"
+    );
+    let body = "{\"bucketId\":\"a\",\"sourceKey\":\"x\",\"destinationKey\":\"y\",\"destinationBucket\":\"b\"}";
+    assert_eq!(body_of(&request).to_json_string(), body);
+    files.move_to_bucket("x", "b", "y").unwrap();
+    let request = seen.recv().unwrap();
+    assert_eq!(
+        request.request_line(),
+        "POST /storage/v1/object/move HTTP/1.1"
+    );
+    assert_eq!(body_of(&request).to_json_string(), body);
+
+    files.create_signed_upload_url_with("x", true).unwrap();
+    assert!(seen.recv().unwrap().has_header("x-upsert: true"));
 }

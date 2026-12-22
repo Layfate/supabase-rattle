@@ -20,6 +20,7 @@ use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::json::{FromJson, Json, ToJson};
 use crate::sync::lock;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -76,18 +77,17 @@ impl FileStore {
     }
 }
 
-#[cfg(all(unix, not(feature = "rattle")))]
+#[cfg(unix)]
 fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)
 }
 
-#[cfg(not(all(unix, not(feature = "rattle"))))]
+#[cfg(not(unix))]
 fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::File::create(path)
 }
@@ -110,6 +110,8 @@ impl SessionStore for FileStore {
         let mut temporary = self.path.clone().into_os_string();
         temporary.push(".tmp");
         let temporary = PathBuf::from(temporary);
+        // One left by a crash may have another mode, which opening it would keep.
+        let _ = std::fs::remove_file(&temporary);
         {
             let mut file = create_private(&temporary)?;
             file.write_all(session.to_json().to_json_string().as_bytes())?;
@@ -169,11 +171,20 @@ pub fn transition(phase: Phase, event: AuthEvent) -> Option<Phase> {
     }
 }
 
-type Listener = Box<dyn Fn(AuthEvent, Option<&Session>) + Send + Sync>;
+type Listener = Arc<dyn Fn(AuthEvent, Option<&Session>) + Send + Sync>;
 
 struct State {
     phase: Phase,
     session: Option<Session>,
+    /// Why the store doesn't hold `session` yet, if saving it failed.
+    unsaved: Option<Error>,
+}
+
+/// Changes that the listeners haven't heard of yet.
+struct Events {
+    waiting: VecDeque<(AuthEvent, Option<Session>)>,
+    /// Whether some thread is calling the listeners now.
+    is_delivering: bool,
 }
 
 /// Holds one user's session: refreshes it before it expires, saves it in a
@@ -185,7 +196,31 @@ pub struct SessionManager {
     store: Arc<dyn SessionStore>,
     state: Mutex<State>,
     listeners: Mutex<Vec<Listener>>,
+    events: Mutex<Events>,
     margin_seconds: u64,
+}
+
+/// Lets others deliver events again, even if a listener panics.
+struct Delivery<'a> {
+    events: &'a Mutex<Events>,
+    is_done: bool,
+}
+
+impl Drop for Delivery<'_> {
+    fn drop(&mut self) {
+        // Once done, another thread may be delivering already.
+        if !self.is_done {
+            lock(self.events).is_delivering = false;
+        }
+    }
+}
+
+/// The store's error, if it doesn't hold the state's session.
+fn saved(state: &State) -> Result<()> {
+    match &state.unsaved {
+        Some(error) => Err(error.clone()),
+        None => Ok(()),
+    }
 }
 
 impl SessionManager {
@@ -200,8 +235,16 @@ impl SessionManager {
         Ok(SessionManager {
             client,
             store,
-            state: Mutex::new(State { phase, session }),
+            state: Mutex::new(State {
+                phase,
+                session,
+                unsaved: None,
+            }),
             listeners: Mutex::new(Vec::new()),
+            events: Mutex::new(Events {
+                waiting: VecDeque::new(),
+                is_delivering: false,
+            }),
             margin_seconds: 60,
         })
     }
@@ -212,12 +255,15 @@ impl SessionManager {
         self
     }
 
-    /// Calls `listener` after every change, with the new session.
+    /// Calls `listener` after every change, in order, with the new session.
+    /// Nothing is locked meanwhile, so it may use the manager. If another
+    /// thread is already calling the listeners, that thread tells them of
+    /// this change too, perhaps after the call that made it has returned.
     pub fn on_change<F>(&self, listener: F)
     where
         F: Fn(AuthEvent, Option<&Session>) + Send + Sync + 'static,
     {
-        lock(&self.listeners).push(Box::new(listener));
+        lock(&self.listeners).push(Arc::new(listener));
     }
 
     pub fn phase(&self) -> Phase {
@@ -229,6 +275,10 @@ impl SessionManager {
         lock(&self.state).session.clone()
     }
 
+    /// Moves to the next phase. The session in memory always changes, even if
+    /// the store fails: Auth has already retired the old refresh token, so
+    /// going back to it would sign the user out. The failure is kept in
+    /// `state.unsaved`, and the next use tries again.
     fn apply(&self, state: &mut State, event: AuthEvent, session: Option<Session>) -> Result<()> {
         let next = match transition(state.phase, event) {
             Some(next) => next,
@@ -239,30 +289,91 @@ impl SessionManager {
                 )));
             }
         };
-        match &session {
-            Some(session) => self.store.save(session)?,
-            None => {
-                if next == Phase::SignedOut {
-                    self.store.clear()?;
-                }
-            }
-        }
+        state.phase = next;
         if next == Phase::SignedOut {
             state.session = None;
+            self.store_state(state);
         } else if session.is_some() {
             state.session = session;
+            self.store_state(state);
         }
-        state.phase = next;
-        for listener in lock(&self.listeners).iter() {
-            listener(event, state.session.as_ref());
-        }
+        lock(&self.events)
+            .waiting
+            .push_back((event, state.session.clone()));
         Ok(())
     }
 
-    /// Starts managing a session you got elsewhere, as from `verify_otp`.
+    /// Makes the store hold what the state does.
+    fn store_state(&self, state: &mut State) {
+        let result = match &state.session {
+            Some(session) => self.store.save(session),
+            None => self.store.clear(),
+        };
+        state.unsaved = result.err();
+    }
+
+    /// Tells the listeners what changed. Call it with no lock held.
+    fn deliver(&self) {
+        {
+            let mut events = lock(&self.events);
+            if events.is_delivering {
+                return;
+            }
+            events.is_delivering = true;
+        }
+        let mut delivery = Delivery {
+            events: &self.events,
+            is_done: false,
+        };
+        loop {
+            let next = {
+                let mut events = lock(delivery.events);
+                let next = events.waiting.pop_front();
+                if next.is_none() {
+                    // Under the same lock, or a change that comes in now
+                    // would wait for the one after it.
+                    events.is_delivering = false;
+                }
+                next
+            };
+            let (event, session) = match next {
+                Some(next) => next,
+                None => {
+                    delivery.is_done = true;
+                    return;
+                }
+            };
+            let listeners = lock(&self.listeners).clone();
+            for listener in listeners.iter() {
+                listener(event, session.as_ref());
+            }
+        }
+    }
+
+    /// Runs `change` on the state, then tells the listeners.
+    fn change<T, F: FnOnce(&mut State) -> Result<T>>(&self, change: F) -> Result<T> {
+        let result = {
+            let mut state = lock(&self.state);
+            change(&mut state)
+        };
+        self.deliver();
+        result
+    }
+
+    /// Whether the store holds the current session. If not, every use of the
+    /// manager tries to save it again.
+    pub fn is_saved(&self) -> bool {
+        lock(&self.state).unsaved.is_none()
+    }
+
+    /// Starts managing a session you got elsewhere, as from `verify_otp`. An
+    /// error means that the store failed: the session is managed all the same,
+    /// but wouldn't survive a restart yet.
     pub fn set_session(&self, session: Session) -> Result<()> {
-        let mut state = lock(&self.state);
-        self.apply(&mut state, AuthEvent::SignedIn, Some(session))
+        self.change(|state| {
+            self.apply(state, AuthEvent::SignedIn, Some(session))?;
+            saved(state)
+        })
     }
 
     pub fn sign_in(&self, email: &str, password: &str) -> Result<Session> {
@@ -279,8 +390,11 @@ impl SessionManager {
 
     /// Refreshes the session now, whatever its expiry.
     pub fn refresh(&self) -> Result<Session> {
-        let mut state = lock(&self.state);
-        self.refresh_locked(&mut state)
+        self.change(|state| {
+            let session = self.refresh_locked(state)?;
+            saved(state)?;
+            Ok(session)
+        })
     }
 
     fn refresh_locked(&self, state: &mut State) -> Result<Session> {
@@ -311,22 +425,26 @@ impl SessionManager {
     /// A good access token, refreshed first if it is within the margin of
     /// expiring.
     pub fn access_token(&self) -> Result<String> {
-        let mut state = lock(&self.state);
-        let expiring = match &state.session {
-            Some(session) => session.expires_within(self.margin_seconds),
-            None => return Err(Error::InvalidInput("no one is signed in".to_string())),
-        };
-        if expiring {
-            if state.phase == Phase::Active {
-                self.apply(&mut state, AuthEvent::TokenExpiring, None)?;
+        self.change(|state| {
+            let expiring = match &state.session {
+                Some(session) => session.expires_within(self.margin_seconds),
+                None => return Err(Error::InvalidInput("no one is signed in".to_string())),
+            };
+            if expiring {
+                if state.phase == Phase::Active {
+                    self.apply(state, AuthEvent::TokenExpiring, None)?;
+                }
+                // The new token is good even if the store failed.
+                return Ok(self.refresh_locked(state)?.access_token);
             }
-            let session = self.refresh_locked(&mut state)?;
-            return Ok(session.access_token);
-        }
-        match &state.session {
-            Some(session) => Ok(session.access_token.clone()),
-            None => Err(Error::InvalidInput("no one is signed in".to_string())),
-        }
+            if state.unsaved.is_some() {
+                self.store_state(state);
+            }
+            match &state.session {
+                Some(session) => Ok(session.access_token.clone()),
+                None => Err(Error::InvalidInput("no one is signed in".to_string())),
+            }
+        })
     }
 
     /// A client that acts as the user, with a fresh access token.
@@ -340,17 +458,26 @@ impl SessionManager {
     pub fn update_user(&self, attributes: Json) -> Result<crate::auth::User> {
         let token = self.access_token()?;
         let user = Auth::new(self.client.clone()).update_user(token.as_str(), attributes)?;
-        let mut state = lock(&self.state);
-        let updated = state.session.clone().map(|mut session| {
-            session.user = user.clone();
-            session
-        });
-        self.apply(&mut state, AuthEvent::UserUpdated, updated)?;
+        self.change(|state| {
+            // Someone else may have signed in, or out, meanwhile.
+            let updated = match &state.session {
+                Some(session) if session.user.id == user.id => {
+                    let mut session = session.clone();
+                    session.user = user.clone();
+                    session
+                }
+                _ => return Ok(()),
+            };
+            self.apply(state, AuthEvent::UserUpdated, Some(updated))?;
+            saved(state)
+        })?;
         Ok(user)
     }
 
     /// Signs out on the server, then forgets the session. The session is
-    /// forgotten even if the server can't be reached.
+    /// forgotten even if the server can't be reached. With
+    /// [`SignOutScope::Others`] only the user's other sessions end, and this
+    /// one stays.
     pub fn sign_out(&self, scope: SignOutScope) -> Result<()> {
         let token = self.session().map(|session| session.access_token);
         let result = match token {
@@ -359,8 +486,13 @@ impl SessionManager {
             }
             None => Ok(()),
         };
-        let mut state = lock(&self.state);
-        self.apply(&mut state, AuthEvent::SignedOut, None)?;
+        if scope == SignOutScope::Others {
+            return result;
+        }
+        self.change(|state| {
+            self.apply(state, AuthEvent::SignedOut, None)?;
+            saved(state)
+        })?;
         match result {
             // An expired token can't sign out, but the session is gone anyway.
             Err(Error::Api(api)) if api.status == 401 || api.status == 403 => Ok(()),

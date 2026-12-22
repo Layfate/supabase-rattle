@@ -223,6 +223,15 @@ pub fn generate(openapi: &Json) -> Result<String> {
     out.push_str("// Don't edit it; generate it again when the schema changes.\n\n");
     out.push_str("#![allow(dead_code)]\n\n");
     out.push_str("use supabase::{FromJson, Json, Result, Table, ToJson};\n");
+    // Names taken so far: `todo_items` and `TodoItems` would both be
+    // `TodoItems`, and a table `todos_insert` would clash with `TodosInsert`.
+    let mut types: Vec<String> = [
+        "FromJson", "Json", "Result", "Table", "ToJson", "Option", "String", "Vec", "Some", "None",
+        "Ok", "Err",
+    ]
+    .iter()
+    .map(|name| name.to_string())
+    .collect();
     for definition in definitions.iter() {
         let table = definition.0.as_str();
         let schema = &definition.1;
@@ -243,7 +252,12 @@ pub fn generate(openapi: &Json) -> Result<String> {
             Some(properties) => properties.clone(),
             None => Vec::new(),
         };
-        let name = type_name(table);
+        let mut name = type_name(table);
+        while types.contains(&name) || types.contains(&format!("{}Insert", name)) {
+            name.push('_');
+        }
+        types.push(name.clone());
+        types.push(format!("{}Insert", name));
         // (column, field, type, optional in rows, optional in inserts)
         let mut columns: Vec<(String, String, String, bool, bool)> = Vec::new();
         let mut used: Vec<String> = Vec::new();
@@ -289,11 +303,17 @@ pub fn generate(openapi: &Json) -> Result<String> {
         emit_struct(&mut out, format!("{}Insert", name).as_str(), &columns, true);
 
         out.push_str(format!("\nimpl {} {{\n", name).as_str());
+        let mut constants: Vec<String> = Vec::new();
         for column in columns.iter() {
+            let mut constant = constant_name(column.1.as_str());
+            while constants.contains(&constant) {
+                constant.push('_');
+            }
+            constants.push(constant.clone());
             out.push_str(
                 format!(
                     "    pub const {}: &'static str = \"{}\";\n",
-                    constant_name(column.1.as_str()),
+                    constant,
                     escape(column.0.as_str())
                 )
                 .as_str(),
@@ -323,6 +343,42 @@ mod tests {
         assert_eq!(type_name("1st"), "T1st");
         assert_eq!(constant_name("type_"), "TYPE");
         assert_eq!(constant_name("name"), "NAME_COLUMN");
+    }
+
+    #[test]
+    fn keeps_names_apart() {
+        let table = Json::parse(
+            "{\"properties\":{\"a\":{\"type\":\"boolean\"},\"A\":{\"type\":\"boolean\"},\
+             \"name\":{\"type\":\"string\"},\"name_column\":{\"type\":\"string\"}}}",
+        )
+        .unwrap();
+        let mut definitions = Json::object();
+        for name in ["todo_items", "TodoItems", "todo_items_insert", "json"] {
+            definitions = definitions.set(name, table.clone());
+        }
+        let source = generate(&Json::object().set("definitions", definitions)).unwrap();
+        for start in ["pub struct ", "    pub const "] {
+            let mut scope = "";
+            let mut names: Vec<(&str, &str)> = Vec::new();
+            for line in source.lines() {
+                if line.starts_with("impl ") {
+                    scope = line;
+                }
+                if let Some(rest) = line.strip_prefix(start) {
+                    let end = rest.find([' ', ':']).unwrap();
+                    let name = if start.starts_with("pub") {
+                        ("", &rest[..end])
+                    } else {
+                        (scope, &rest[..end])
+                    };
+                    assert!(!names.contains(&name), "{:?} twice in:\n{}", name, source);
+                    names.push(name);
+                }
+            }
+            assert!(names.len() >= 8, "{:?}", names);
+        }
+        assert!(!source.contains("pub struct Json "));
+        assert!(source.contains("const NAME: &'static str = \"todo_items_insert\";"));
     }
 
     #[test]

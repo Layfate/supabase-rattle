@@ -9,7 +9,7 @@
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::http::Method;
-use crate::json::{FromJson, Json};
+use crate::json::{FromJson, Json, ToJson};
 use crate::url::{encode_component, encode_path, query_string};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +97,55 @@ impl FileOptions {
     }
 }
 
+/// A bucket's settings, for [`Storage::create_bucket_with`] and
+/// [`Storage::update_bucket_with`]. Storage enforces the limits on every
+/// upload, whoever makes it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BucketOptions {
+    /// Anyone can read the files, without a key.
+    pub public: bool,
+    /// The largest file, in bytes. `None` leaves only the project's limit.
+    pub file_size_limit: Option<u64>,
+    /// The content types that files may have, as `"image/png"` or `"image/*"`.
+    /// Empty allows any.
+    pub allowed_mime_types: Vec<String>,
+}
+
+impl BucketOptions {
+    pub fn new() -> BucketOptions {
+        BucketOptions::default()
+    }
+
+    pub fn public(mut self, public: bool) -> BucketOptions {
+        self.public = public;
+        self
+    }
+
+    pub fn file_size_limit(mut self, bytes: u64) -> BucketOptions {
+        self.file_size_limit = Some(bytes);
+        self
+    }
+
+    pub fn allow_mime_type(mut self, content_type: &str) -> BucketOptions {
+        self.allowed_mime_types.push(content_type.to_string());
+        self
+    }
+
+    fn to_json(&self, id: &str) -> Json {
+        let types = if self.allowed_mime_types.is_empty() {
+            Json::Null
+        } else {
+            self.allowed_mime_types.to_json()
+        };
+        Json::object()
+            .set("id", id)
+            .set("name", id)
+            .set("public", self.public)
+            .set("file_size_limit", self.file_size_limit)
+            .set("allowed_mime_types", types)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Storage {
     client: Client,
@@ -147,6 +196,21 @@ impl Storage {
         Ok(())
     }
 
+    /// Creates a bucket with limits on its files.
+    pub fn create_bucket_with(&self, id: &str, options: &BucketOptions) -> Result<()> {
+        let body = options.to_json(id);
+        self.call(Method::Post, "/storage/v1/bucket", Some(&body))?;
+        Ok(())
+    }
+
+    /// Replaces all of a bucket's settings.
+    pub fn update_bucket_with(&self, id: &str, options: &BucketOptions) -> Result<()> {
+        let path = format!("/storage/v1/bucket/{}", encode_component(id));
+        self.call(Method::Put, path.as_str(), Some(&options.to_json(id)))?;
+        Ok(())
+    }
+
+    /// Makes a bucket public or private, and keeps its other settings.
     pub fn update_bucket(&self, id: &str, public: bool) -> Result<()> {
         let path = format!("/storage/v1/bucket/{}", encode_component(id));
         let body = Json::object()
@@ -361,6 +425,21 @@ fn fill(reader: &mut dyn std::io::Read, buffer: &mut [u8]) -> Result<usize> {
     Ok(filled)
 }
 
+/// Removes the bytes that the server took when its offset went from `before`
+/// to `after`. Any other offset than one inside `pending` means that the
+/// reader is at the wrong place, and going on would corrupt the file.
+fn drop_accepted(pending: &mut Vec<u8>, before: u64, after: u64) -> Result<()> {
+    let most = before.saturating_add(pending.len() as u64);
+    if after < before || after > most {
+        return Err(Error::Protocol(format!(
+            "the server is at byte {} of the upload, not between {} and {}",
+            after, before, most
+        )));
+    }
+    pending.drain(..(after - before) as usize);
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct BucketApi {
     client: Client,
@@ -504,16 +583,27 @@ impl BucketApi {
 
     /// Moves a file within the bucket.
     pub fn move_file(&self, from: &str, to: &str) -> Result<()> {
-        let body = Json::object()
+        self.transfer("move", from, None, to)?;
+        Ok(())
+    }
+
+    /// Moves a file to another bucket.
+    pub fn move_to_bucket(&self, from: &str, bucket: &str, to: &str) -> Result<()> {
+        self.transfer("move", from, Some(bucket), to)?;
+        Ok(())
+    }
+
+    fn transfer(&self, action: &str, from: &str, bucket: Option<&str>, to: &str) -> Result<Json> {
+        let mut body = Json::object()
             .set("bucketId", self.bucket.as_str())
             .set("sourceKey", from)
             .set("destinationKey", to);
-        let request = self
-            .client
-            .request(Method::Post, "/storage/v1/object/move")
-            .json(&body);
-        self.client.execute(request)?.error_for_status()?;
-        Ok(())
+        if let Some(bucket) = bucket {
+            body = body.set("destinationBucket", bucket);
+        }
+        let path = format!("/storage/v1/object/{}", action);
+        let request = self.client.request(Method::Post, path.as_str()).json(&body);
+        self.client.execute(request)?.error_for_status()?.json()
     }
 
     /// A URL that anyone can use to download the file for `expires_in` seconds.
@@ -537,18 +627,18 @@ impl BucketApi {
 
     /// Copies a file within the bucket, and returns the new key.
     pub fn copy_file(&self, from: &str, to: &str) -> Result<String> {
-        let body = Json::object()
-            .set("bucketId", self.bucket.as_str())
-            .set("sourceKey", from)
-            .set("destinationKey", to);
-        let request = self
-            .client
-            .request(Method::Post, "/storage/v1/object/copy")
-            .json(&body);
-        let json = self.client.execute(request)?.error_for_status()?.json()?;
+        let json = self.transfer("copy", from, None, to)?;
         Ok(json
             .str_field("Key")
             .unwrap_or_else(|| format!("{}/{}", self.bucket, to)))
+    }
+
+    /// Copies a file to another bucket, and returns the new key.
+    pub fn copy_to_bucket(&self, from: &str, bucket: &str, to: &str) -> Result<String> {
+        let json = self.transfer("copy", from, Some(bucket), to)?;
+        Ok(json
+            .str_field("Key")
+            .unwrap_or_else(|| format!("{}/{}", bucket, to)))
     }
 
     /// A file's details, such as its size, content type and timestamps.
@@ -609,9 +699,18 @@ impl BucketApi {
     /// A URL that someone without a key may upload this one file to, for two
     /// hours, with [`BucketApi::upload_to_signed_url`].
     pub fn create_signed_upload_url(&self, path: &str) -> Result<SignedUpload> {
-        let request = self
+        self.create_signed_upload_url_with(path, false)
+    }
+
+    /// Like [`BucketApi::create_signed_upload_url`]. With `upsert` the upload
+    /// may replace a file that is already there.
+    pub fn create_signed_upload_url_with(&self, path: &str, upsert: bool) -> Result<SignedUpload> {
+        let mut request = self
             .client
             .request(Method::Post, self.prefixed("upload/sign", path).as_str());
+        if upsert {
+            request.set_header("x-upsert", "true");
+        }
         let json = self.client.execute(request)?.error_for_status()?.json()?;
         let relative = match json.str_field("url") {
             Some(url) => url,
@@ -834,20 +933,29 @@ impl BucketApi {
         reader: &mut dyn std::io::Read,
         mut progress: Option<&mut dyn FnMut(u64, u64)>,
     ) -> Result<()> {
-        let mut buffer = vec![0u8; RESUMABLE_CHUNK_BYTES];
-        // Bytes read from `reader` but not yet accepted by the server.
+        // Bytes from `upload.offset` on that the server hasn't accepted yet.
         let mut pending: Vec<u8> = Vec::new();
-        let mut failures = 0;
+        let mut failures: u32 = 0;
         while upload.offset < upload.total {
-            if pending.is_empty() {
-                let count = fill(reader, buffer.as_mut_slice())?;
-                if count == 0 {
+            // Fill the chunk up, even after the server took only part of one:
+            // it wants every chunk but the last to be whole.
+            let left = upload.total - upload.offset;
+            let want = if left < RESUMABLE_CHUNK_BYTES as u64 {
+                left as usize
+            } else {
+                RESUMABLE_CHUNK_BYTES
+            };
+            let have = pending.len();
+            if have < want {
+                pending.resize(want, 0);
+                let count = fill(reader, &mut pending[have..])?;
+                if have + count < want {
                     return Err(Error::InvalidInput(format!(
                         "the reader ended at {} of {} bytes",
-                        upload.offset, upload.total
+                        upload.offset.saturating_add((have + count) as u64),
+                        upload.total
                     )));
                 }
-                pending.extend_from_slice(&buffer[..count]);
             }
             let mut request = self
                 .tus_request(Method::Patch, upload.url.as_str())
@@ -857,6 +965,7 @@ impl BucketApi {
                 .client
                 .execute(request)
                 .and_then(|response| response.error_for_status());
+            let before = upload.offset;
             match sent {
                 Ok(response) => {
                     let next = match response
@@ -864,10 +973,14 @@ impl BucketApi {
                         .map(|value| value.trim().parse::<u64>())
                     {
                         Some(Ok(next)) => next,
-                        _ => upload.offset.saturating_add(pending.len() as u64),
+                        _ => before.saturating_add(pending.len() as u64),
                     };
-                    let accepted = next.saturating_sub(upload.offset) as usize;
-                    pending.drain(..accepted.min(pending.len()));
+                    if next == before {
+                        return Err(Error::Protocol(
+                            "the server accepted none of an upload's chunk".to_string(),
+                        ));
+                    }
+                    drop_accepted(&mut pending, before, next)?;
                     upload.offset = next;
                     failures = 0;
                     if let Some(callback) = progress.as_mut() {
@@ -875,17 +988,15 @@ impl BucketApi {
                     }
                 }
                 Err(error) => {
-                    failures += 1;
-                    if failures > 3
-                        || !matches!(error, Error::Io(_) | Error::Timeout) && !error.is_retryable()
-                    {
+                    // 409 means that the server is at another offset than ours.
+                    if failures >= 3 || !(error.is_retryable() || error.status() == Some(409)) {
                         return Err(error);
                     }
-                    // Learn how much arrived, and send the rest of the chunk.
-                    let before = upload.offset;
+                    std::thread::sleep(self.client.options().retry.delay(failures));
+                    failures += 1;
+                    // Learn how much arrived, and send what is missing.
                     let after = self.resumable_offset(upload)?;
-                    let accepted = after.saturating_sub(before) as usize;
-                    pending.drain(..accepted.min(pending.len()));
+                    drop_accepted(&mut pending, before, after)?;
                 }
             }
         }

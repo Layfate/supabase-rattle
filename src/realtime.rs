@@ -226,7 +226,8 @@ pub enum RealtimeEvent {
         topic: String,
         payload: Json,
     },
-    /// The server refused or dropped a channel.
+    /// The server refused or dropped a channel. The connection joins it again
+    /// after a delay, until [`RealtimeConnection::leave`].
     ChannelError {
         topic: String,
         message: String,
@@ -260,6 +261,11 @@ struct Channel {
     config: ChannelConfig,
     join_ref: String,
     joined: bool,
+    /// When to send the join again: after its reply is overdue, or after the
+    /// server refused or dropped the channel. `None` once joined.
+    rejoin_at: Option<Instant>,
+    /// Joins that failed in a row, which picks the next delay.
+    failures: usize,
     presence: PresenceState,
 }
 
@@ -269,8 +275,22 @@ pub struct RealtimeOptions {
     pub heartbeat_interval: Duration,
     /// How long a join or a heartbeat may wait for its reply.
     pub reply_timeout: Duration,
-    /// Waits between reconnect tries; the last one repeats.
+    /// Waits between tries to reconnect, and to rejoin a channel that the
+    /// server dropped; the last one repeats.
     pub reconnect_delays: Vec<Duration>,
+}
+
+impl RealtimeOptions {
+    /// The wait after `failures` tries that failed.
+    fn delay(&self, failures: usize) -> Duration {
+        match self.reconnect_delays.get(failures) {
+            Some(delay) => *delay,
+            None => match self.reconnect_delays.last() {
+                Some(delay) => *delay,
+                None => Duration::from_secs(1),
+            },
+        }
+    }
 }
 
 impl Default for RealtimeOptions {
@@ -474,18 +494,27 @@ impl RealtimeConnection {
         if let Some(join_ref) = join_ref {
             message = message.set("join_ref", join_ref.as_str());
         }
+        self.send(&message)?;
+        Ok(reference)
+    }
+
+    /// Sends a message, and drops the link if that fails. With no link there
+    /// is none to drop: counting that as a failure would put off the
+    /// reconnect each time.
+    fn send(&mut self, message: &Json) -> Result<()> {
         let text = message.to_json_string();
         let result = match self.socket.as_mut() {
             Some(socket) => socket.send_text(text.as_str()),
-            None => Err(Error::Realtime("not connected; retrying".to_string())),
-        };
-        match result {
-            Ok(()) => Ok(reference),
-            Err(error) => {
-                self.drop_link(error.to_string());
-                Err(error)
+            None => {
+                return Err(Error::Realtime(
+                    "not connected; next_event reconnects".to_string(),
+                ));
             }
+        };
+        if let Err(error) = &result {
+            self.drop_link(error.to_string());
         }
+        result
     }
 
     fn join_payload(&self, config: &ChannelConfig) -> Json {
@@ -498,7 +527,7 @@ impl RealtimeConnection {
         payload
     }
 
-    fn send_join(&mut self, index: usize) -> Result<String> {
+    fn send_join(&mut self, index: usize) -> Result<()> {
         let topic = self.channels[index].topic.clone();
         let payload = self.join_payload(&self.channels[index].config);
         let reference = self.make_ref();
@@ -510,16 +539,31 @@ impl RealtimeConnection {
             .set("payload", payload)
             .set("ref", reference.as_str())
             .set("join_ref", reference.as_str());
-        let text = message.to_json_string();
-        let result = match self.socket.as_mut() {
-            Some(socket) => socket.send_text(text.as_str()),
-            None => Err(Error::Realtime("not connected".to_string())),
-        };
-        match result {
-            Ok(()) => Ok(reference),
-            Err(error) => {
-                self.drop_link(error.to_string());
-                Err(error)
+        // Try again if no reply comes.
+        self.channels[index].rejoin_at = Some(Instant::now() + self.options.reply_timeout);
+        self.send(&message)
+    }
+
+    /// Plans the next join of a channel that the server refused or dropped.
+    fn rejoin_later(&mut self, index: usize) {
+        let delay = self.options.delay(self.channels[index].failures);
+        let channel = &mut self.channels[index];
+        channel.joined = false;
+        channel.failures = channel.failures.saturating_add(1);
+        channel.rejoin_at = Some(Instant::now() + delay);
+    }
+
+    /// Joins the channels whose time has come.
+    fn rejoin_due(&mut self) {
+        let now = Instant::now();
+        for index in 0..self.channels.len() {
+            let due = match self.channels[index].rejoin_at {
+                Some(at) => at <= now,
+                None => false,
+            };
+            // A failure to send drops the link, which plans every rejoin.
+            if due && self.send_join(index).is_err() {
+                return;
             }
         }
     }
@@ -532,9 +576,10 @@ impl RealtimeConnection {
     }
 
     /// Joins a channel and waits for Realtime to accept it. Events that
-    /// arrive meanwhile are kept for `next_event`.
+    /// arrive meanwhile are kept for `next_event`. If it fails, the channel
+    /// isn't joined, and isn't tried again. Joining a channel again changes
+    /// its configuration.
     pub fn join(&mut self, topic: &str, config: ChannelConfig) -> Result<()> {
-        let full = full_topic(topic);
         let index = match self.find(topic) {
             Some(index) => {
                 self.channels[index].config = config;
@@ -542,16 +587,40 @@ impl RealtimeConnection {
             }
             None => {
                 self.channels.push(Channel {
-                    topic: full.clone(),
+                    topic: full_topic(topic),
                     config,
                     join_ref: String::new(),
                     joined: false,
+                    rejoin_at: None,
+                    failures: 0,
                     presence: PresenceState::new(),
                 });
                 self.channels.len() - 1
             }
         };
-        self.send_join(index)?;
+        // Any error before this point is about an earlier join.
+        let earlier = self.events.len();
+        let result = match self.send_join(index) {
+            Ok(()) => self.await_join(topic, earlier),
+            Err(error) => Err(error),
+        };
+        match &result {
+            Ok(()) => {}
+            // The server may still accept it, so say that it's off.
+            Err(Error::Timeout) => {
+                let _ = self.leave(topic);
+            }
+            Err(_) => {
+                if let Some(index) = self.find(topic) {
+                    self.channels.remove(index);
+                }
+            }
+        }
+        result
+    }
+
+    fn await_join(&mut self, topic: &str, earlier: usize) -> Result<()> {
+        let short = short_topic(full_topic(topic).as_str());
         let deadline = Instant::now() + self.options.reply_timeout;
         loop {
             if let Some(index) = self.find(topic) {
@@ -560,22 +629,18 @@ impl RealtimeConnection {
                 }
             }
             // A refusal was queued as a ChannelError for this topic.
-            let refused = self.events.iter().position(|event| match event {
-                RealtimeEvent::ChannelError { topic: failed, .. } => {
-                    *failed == short_topic(full.as_str())
-                }
-                _ => false,
-            });
-            if let Some(position) = refused {
-                if let Some(RealtimeEvent::ChannelError { message, .. }) =
-                    self.events.remove(position)
-                {
-                    if let Some(index) = self.find(topic) {
-                        self.channels.remove(index);
+            for position in earlier..self.events.len() {
+                let refusal = match &self.events[position] {
+                    RealtimeEvent::ChannelError { topic, message } if *topic == short => {
+                        Some(message.clone())
                     }
+                    _ => None,
+                };
+                if let Some(message) = refusal {
+                    self.events.remove(position);
                     return Err(Error::Realtime(format!(
                         "can't join {}: {}",
-                        topic, message
+                        short, message
                     )));
                 }
             }
@@ -682,15 +747,10 @@ impl RealtimeConnection {
         }
         for channel in self.channels.iter_mut() {
             channel.joined = false;
+            // Reconnecting joins them all.
+            channel.rejoin_at = None;
         }
-        let delays = &self.options.reconnect_delays;
-        let retry_in = if delays.is_empty() {
-            Duration::from_secs(1)
-        } else if self.failures < delays.len() {
-            delays[self.failures]
-        } else {
-            delays[delays.len() - 1]
-        };
+        let retry_in = self.options.delay(self.failures);
         self.failures = self.failures.saturating_add(1);
         self.reconnect_at = Some(Instant::now() + retry_in);
         self.events
@@ -751,7 +811,8 @@ impl RealtimeConnection {
                 }
             }
         }
-        // Wake in time for the next heartbeat.
+        self.rejoin_due();
+        // Wake in time for the next heartbeat or rejoin.
         let until_heartbeat = self
             .options
             .heartbeat_interval
@@ -761,6 +822,16 @@ impl RealtimeConnection {
             Some(limit) if limit < until_heartbeat => limit,
             _ => until_heartbeat,
         };
+        let now = Instant::now();
+        let mut wait = wait;
+        for channel in self.channels.iter() {
+            if let Some(at) = channel.rejoin_at {
+                let left = at.saturating_duration_since(now);
+                if left < wait {
+                    wait = left;
+                }
+            }
+        }
         let read = match self.socket.as_mut() {
             Some(socket) => socket.read(Some(wait)),
             None => return Ok(()),
@@ -809,6 +880,8 @@ impl RealtimeConnection {
                 if is_join {
                     if ok {
                         self.channels[index].joined = true;
+                        self.channels[index].rejoin_at = None;
+                        self.channels[index].failures = 0;
                         self.events
                             .push_back(RealtimeEvent::Subscribed { topic: short });
                     } else {
@@ -820,6 +893,7 @@ impl RealtimeConnection {
                                     .unwrap_or_else(|| response.to_json_string())
                             })
                             .unwrap_or_default();
+                        self.rejoin_later(index);
                         self.events.push_back(RealtimeEvent::ChannelError {
                             topic: short,
                             message: reason,
@@ -834,6 +908,15 @@ impl RealtimeConnection {
             .channels
             .iter()
             .position(|channel| channel.topic == topic);
+        // Phoenix ends a join by its ref. When a topic is joined again, the
+        // end of the earlier join must not take the new one with it.
+        if event == "phx_close" || event == "phx_error" {
+            if let (Some(index), Some(ended)) = (index, &reference) {
+                if self.channels[index].join_ref != *ended {
+                    return;
+                }
+            }
+        }
         match event.as_str() {
             "broadcast" => {
                 let inner = payload.get("payload").cloned().unwrap_or(Json::Null);
@@ -884,7 +967,7 @@ impl RealtimeConnection {
             }),
             "phx_error" => {
                 if let Some(index) = index {
-                    self.channels[index].joined = false;
+                    self.rejoin_later(index);
                 }
                 self.events.push_back(RealtimeEvent::ChannelError {
                     topic: short,
@@ -907,10 +990,12 @@ impl RealtimeConnection {
     }
 
     /// The next event, waiting at most `wait` (`None` waits forever).
-    /// `Ok(None)` means nothing happened in time. Heartbeats and reconnects
-    /// happen while waiting.
+    /// `Ok(None)` means nothing happened in time. A `wait` of zero polls for
+    /// what has already arrived. Heartbeats, reconnects and rejoins happen in
+    /// here, so call it often.
     pub fn next_event(&mut self, wait: Option<Duration>) -> Result<Option<RealtimeEvent>> {
         let started = Instant::now();
+        let mut has_pumped = false;
         loop {
             if let Some(event) = self.events.pop_front() {
                 return Ok(Some(event));
@@ -918,13 +1003,14 @@ impl RealtimeConnection {
             let remaining = match wait {
                 Some(limit) => {
                     let spent = started.elapsed();
-                    if spent >= limit {
+                    if spent >= limit && has_pumped {
                         return Ok(None);
                     }
-                    Some(limit - spent)
+                    Some(limit.saturating_sub(spent))
                 }
                 None => None,
             };
+            has_pumped = true;
             self.pump(remaining)?;
         }
     }

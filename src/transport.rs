@@ -94,6 +94,23 @@ impl CancelToken {
         self.state.cancelled.load(Ordering::SeqCst)
     }
 
+    /// Sleeps for `duration`, or until the token is cancelled.
+    pub(crate) fn sleep(&self, duration: Duration) {
+        let started = Instant::now();
+        while !self.is_cancelled() {
+            let spent = started.elapsed();
+            if spent >= duration {
+                return;
+            }
+            let left = duration - spent;
+            std::thread::sleep(if left < CANCEL_POLL {
+                left
+            } else {
+                CANCEL_POLL
+            });
+        }
+    }
+
     fn register(&self, stream: &TcpStream) -> Option<u64> {
         let clone = stream.try_clone().ok()?;
         let id = self.state.next_id.fetch_add(1, Ordering::SeqCst);
@@ -306,6 +323,7 @@ impl HttpTransport {
                 return Err(Error::Cancelled);
             }
         }
+        request.check_headers()?;
         let url = Url::parse(request.url.as_str())?;
         let target = self.target(&url, request.url.as_str())?;
         let wire = encode_request(request, &url, self.keep_alive);
@@ -400,7 +418,7 @@ struct ReadContext<'a> {
     cancel: Option<&'a CancelToken>,
 }
 
-/// How often a read checks for cancellation.
+/// How often a read, or a wait before a retry, checks for cancellation.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 /// Reads some bytes, waiting at most `context.idle`, and gives up early if

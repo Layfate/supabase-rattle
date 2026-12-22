@@ -67,11 +67,13 @@ mod integration_tests;
 #[cfg(test)]
 mod mock_tests;
 #[cfg(test)]
+mod regression_tests;
+#[cfg(test)]
 mod stress_tests;
 
 pub use auth::{
-    AssuranceLevel, Auth, AuthAdmin, Factor, Identity, Mfa, OtpType, Session, SignOutScope, SignUp,
-    TotpEnrollment, User,
+    AssuranceLevel, Auth, AuthAdmin, AuthOptions, Factor, Identity, Mfa, OtpType, PhoneChannel,
+    PhoneOtpType, Session, SignOutScope, SignUp, SsoProvider, TotpEnrollment, User,
 };
 pub use client::{Client, ClientOptions, KeyKind, RetryPolicy, redacted};
 pub use error::{ApiError, Error, Result};
@@ -86,8 +88,8 @@ pub use realtime::{
 };
 pub use session::{AuthEvent, FileStore, MemoryStore, SessionManager, SessionStore};
 pub use storage::{
-    Bucket, BucketApi, FileObject, FileOptions, ListOptions, ResumableUpload, SignedUpload,
-    SignedUrl, Storage, TransformOptions,
+    Bucket, BucketApi, BucketOptions, FileObject, FileOptions, ListOptions, ResumableUpload,
+    SignedUpload, SignedUrl, Storage, TransformOptions,
 };
 pub use transport::{CancelToken, HttpTransport, Transport};
 pub use typed::{Table, TypedQuery};

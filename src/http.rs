@@ -168,6 +168,21 @@ impl Request {
         self
     }
 
+    /// Refuses a header that can't be sent as it is, such as a value with a
+    /// line break. The error names the header but not its value, which may be
+    /// a secret.
+    pub fn check_headers(&self) -> Result<()> {
+        for pair in self.headers.iter() {
+            if !is_valid_header(pair.0.as_str(), pair.1.as_str()) {
+                return Err(Error::InvalidInput(format!(
+                    "the header {:?} has a character that HTTP doesn't allow",
+                    pair.0
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Sends the request on a fresh connection with no pooling, retries or
     /// TLS bridge. A [`crate::Client`] is usually what you want instead.
     pub fn send(&self) -> Result<Response> {
@@ -266,6 +281,7 @@ pub fn encode_request(request: &Request, url: &Url, keep_alive: bool) -> Vec<u8>
             continue;
         }
         // A line break in a name or value would let it add headers of its own.
+        // Sending refuses these first, with `Request::check_headers`.
         if !is_valid_header(name, pair.1.as_str()) {
             continue;
         }

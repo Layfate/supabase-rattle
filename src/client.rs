@@ -231,6 +231,14 @@ pub fn redacted(secret: &str) -> String {
     }
 }
 
+/// Waits before a retry, unless the request is cancelled meanwhile.
+fn wait(request: &Request, delay: Duration) {
+    match &request.cancel {
+        Some(token) => token.sleep(delay),
+        None => std::thread::sleep(delay),
+    }
+}
+
 fn env_var(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
@@ -248,7 +256,9 @@ impl Client {
     pub fn with_options(url: &str, key: &str, options: ClientOptions) -> Result<Client> {
         let url = trim_base(url);
         Url::parse(url.as_str())?;
-        if key.trim().is_empty() {
+        // A key read from a file often ends with a line break.
+        let key = key.trim();
+        if key.is_empty() {
             return Err(Error::InvalidInput("the API key is empty".to_string()));
         }
         let transport: Arc<dyn Transport> = match &options.transport {
@@ -371,6 +381,14 @@ impl Client {
         QueryBuilder::rpc(self.clone(), function, params)
     }
 
+    /// Like [`Client::rpc`], for a function that only reads (`stable` or
+    /// `immutable`). It is a `GET`, so it is retried like any other read, and
+    /// caches may keep the answer. The arguments go into the URL: don't pass
+    /// secrets.
+    pub fn rpc_get(&self, function: &str, params: &Json) -> QueryBuilder {
+        QueryBuilder::rpc_get(self.clone(), function, params)
+    }
+
     /// Sign-up, sign-in and the rest of Supabase Auth.
     pub fn auth(&self) -> Auth {
         Auth::new(self.clone())
@@ -426,6 +444,7 @@ impl Client {
     /// pass, with exponential backoff. The response is returned whatever its
     /// status; see [`Response::error_for_status`].
     pub fn execute(&self, request: Request) -> Result<Response> {
+        request.check_headers()?;
         let policy = self.options.retry;
         let retryable = request.method.is_idempotent();
         let mut attempt: u32 = 0;
@@ -449,14 +468,14 @@ impl Client {
                             delay = if wanted > most { most } else { wanted };
                         }
                     }
-                    std::thread::sleep(delay);
+                    wait(&request, delay);
                 }
                 Err(error) => {
                     let transient = matches!(error, Error::Io(_) | Error::Timeout);
                     if !(may_retry && transient) {
                         return Err(error);
                     }
-                    std::thread::sleep(policy.delay(attempt));
+                    wait(&request, policy.delay(attempt));
                 }
             }
             if let Some(token) = &request.cancel {
@@ -471,6 +490,7 @@ impl Client {
     /// Sends a request and streams a successful body into `sink`, with no
     /// retries (the sink may already have bytes).
     pub fn execute_to(&self, request: Request, sink: &mut dyn Write) -> Result<Response> {
+        request.check_headers()?;
         self.transport.send_to(&request, sink)
     }
 }

@@ -1,17 +1,9 @@
-//! The few places where Rattle's `std` and Rust's differ in signature.
-//!
-//! In Rattle a panic aborts, so locks can't be poisoned, and `Mutex::lock`
-//! returns the guard itself. In Rust it returns a `Result`. The Bazel build
-//! turns on the `rattle` feature, which picks the Rattle spelling.
+//! Locks and the clock.
 
 use std::sync::{Mutex, MutexGuard};
 
-#[cfg(feature = "rattle")]
-pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock()
-}
-
-#[cfg(not(feature = "rattle"))]
+/// Locks `mutex`. In a `.rs` file Rattle's `Mutex::lock` gives a `Result`, as
+/// Rust's does, but never an `Err`, since a panic there aborts.
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic elsewhere can't leave our data half-written in a way that
     // matters here, so a poisoned lock is still usable.

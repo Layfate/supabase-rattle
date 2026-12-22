@@ -73,7 +73,9 @@ impl ManagementClient {
         access_token: &str,
         options: ClientOptions,
     ) -> Result<ManagementClient> {
-        if access_token.trim().is_empty() {
+        // A token read from a file often ends with a line break.
+        let access_token = access_token.trim();
+        if access_token.is_empty() {
             return Err(Error::InvalidInput("the access token is empty".to_string()));
         }
         let base = crate::url::trim_base(base);
