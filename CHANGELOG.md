@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.5.0 — 2026-12-22
+
+A hardening release: every module reviewed, and each bug below has a test
+that failed before the fix.
+
+### Changed behavior
+- A request with a header that HTTP can't carry, such as a value with a line
+  break, is `Error::InvalidInput`. Before, the header was silently left out.
+- URLs with a space or a control character are `Error::InvalidUrl`.
+- `SessionManager::sign_out` with `SignOutScope::Others` keeps this session.
+- `RealtimeConnection::join` that fails leaves the channel unjoined. Before,
+  it stayed on the list and was tried again on every reconnect.
+- The `rattle` Cargo feature is gone; nothing needs it.
+
+### Fixed
+- **Realtime:** a channel that the server closed with an error was never
+  joined again. Sending while disconnected put off the reconnect, for as long
+  as you kept sending. An old error could fail a new `join`, and the end of an
+  earlier join of the same topic ended the new one. `next_event` with a wait
+  of zero never read the socket.
+- **Sessions:** if the store failed after a refresh, the new token was lost
+  and the used-up one kept, which signed the user out. Listeners that used the
+  manager deadlocked. Signing out kept the session if the store failed.
+  `update_user` could overwrite a user who had signed in meanwhile.
+  `FileStore` would have lost mode 0600 when built by Rattle.
+- **Storage:** a resumable upload that the server had partly accepted went on
+  with a chunk of the wrong size, which Storage refuses. One that made no
+  progress looped forever.
+- **HTTP:** `http://host?x=/y` was sent to the wrong host. An API key with a
+  trailing line break made every request fail. Cancelling now also interrupts
+  the wait before a retry.
+- **Type generation:** tables or columns with colliding names gave code that
+  didn't compile.
+- **tls-bridge:** uploads over 64 KB could stall during the TLS handshake,
+  and connections that the server had closed were kept, with two threads each,
+  until the client went away. If the target can't be reached or trusted, the
+  client now gets a 502 with the reason.
+
+### Added
+- **Auth:** phone sign-up and sign-in, one-time codes by SMS or WhatsApp,
+  `sign_in_with_id_token`, `sign_in_with_sso`, `sign_in_with_web3`,
+  `verify_token_hash`, `resend`, `reauthenticate`, and `AuthOptions`
+  (redirect, metadata, CAPTCHA, PKCE) for the calls that send an email.
+- **Database:** `rpc_get`, `ignore_duplicates`, `max_affected`,
+  `strip_nulls`, `or_foreign`, `ilike_all_of`, `matches_regex`,
+  `matches_regex_any_case`; `select` may span several lines;
+  `returning_minimal` works before or after the verb. `TypedQuery`: `is`,
+  `in_list`, `ilike`.
+- **Storage:** `BucketOptions` (size and type limits), `copy_to_bucket`,
+  `move_to_bucket`, and signed upload URLs that may replace a file.
+- `SessionManager::is_saved`.
+
+### Known limits
+- Still not compiled by the Rattle toolchain, so no proofs have run.
+  `docs/RATTLE.md` now has the actual steps and requirements.
+
 ## 0.4.0 — 2026-12-21
 
 The v0.2 (connectivity), v0.3 (feature parity) and v0.4 (verification

@@ -7,9 +7,11 @@ says how much of that supabase-rattle has today, and what it rests on.
 ## Status
 
 **No proof has been run yet.** The crate has not been compiled by the Rattle
-toolchain: it needs x86-64 Linux, hours of bootstrap and 16–32 GB of memory,
+toolchain: it needs x86-64 Linux, hours of bootstrap and 32 GB of memory,
 which the hosted CI runners don't have (see [docs/RATTLE.md](docs/RATTLE.md)).
-Everything below marked *planned* waits on that.
+Everything below marked *planned* waits on that. What has been checked is that
+every `std` name that the crate uses exists in Rattle's library source. That
+says nothing about types, or about what the prover accepts.
 
 | Property | How it's checked today | Planned |
 |---|---|---|

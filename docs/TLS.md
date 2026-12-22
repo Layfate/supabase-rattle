@@ -13,7 +13,7 @@ WebSocket's bytes like any others.
 
 ## With the bundled bridge
 
-`tools/tls-bridge` is a 250-line program on top of
+`tools/tls-bridge` is a 400-line program on top of
 [rustls](https://github.com/rustls/rustls) (with aws-lc-rs and post-quantum
 key exchange) and the Mozilla root certificates from webpki-roots. Release
 builds for Linux, macOS and Windows are attached to each
@@ -43,6 +43,9 @@ What the bridge guarantees:
 - **It doesn't look at the traffic.** It forwards bytes in both directions
   and never parses, logs or stores them, so keys and tokens pass through
   unrecorded.
+- **It says why it failed.** If the target can't be reached, or its
+  certificate doesn't check out, the client gets an HTTP 502 with
+  `"code":"tls_bridge"` and the reason, and nothing was sent.
 - **It listens on loopback by default**, and warns if you bind it to
   anything else. Anyone who can reach its port can use it to talk to your
   project (with their own key), so keep it on 127.0.0.1 or a private

@@ -22,6 +22,7 @@ their releases.
 | Embedded resources (joins), foreign-table order/limit | ✅ | 🟡 | ✅ |
 | Counts (exact / planned / estimated), `head` | ✅ | ✅ | ✅ |
 | Schema selection | ✅ | ✅ | ✅ |
+| Regex filters, `max_affected`, stripped nulls, `GET` RPC | ✅ | – | ✅ |
 | CSV, `explain`, `rollback` | ✅ | – | ✅ (mock only for explain/rollback) |
 | Typed rows | ✅ generated TS types | via structs | ✅ `Table` + `codegen` |
 | **Auth** | | | |
@@ -31,10 +32,13 @@ their releases.
 | MFA (TOTP) | ✅ | ? | ✅ |
 | Identity linking | ✅ | ? | ✅ (mock only: needs a provider) |
 | Auto refresh, session persistence | ✅ | – | ✅ `SessionManager`, `FileStore` |
-| Phone, SSO/SAML, Web3, ID-token sign-in | ✅ | 🟡 | – |
+| Phone sign-in (SMS, WhatsApp) | ✅ | 🟡 | ✅ (tested with a test number, no SMS sent) |
+| SSO/SAML, Web3, ID-token sign-in | ✅ | 🟡 | ✅ (mock only: needs a provider) |
+| Redirects, CAPTCHA and PKCE for emails, `resend`, `reauthenticate` | ✅ | 🟡 | ✅ (mock only) |
 | Admin API | ✅ | ✅ | ✅ |
 | **Storage** | | | |
 | Buckets, upload, download, list, move, copy, remove | ✅ | ✅ | ✅ |
+| Bucket size and type limits, copy and move across buckets | ✅ | 🟡 | ✅ |
 | Signed URLs (download and upload) | ✅ | ✅ | ✅ |
 | Resumable (TUS) uploads | via tus-js | – | ✅ |
 | Image transformations | ✅ | ✅ | ✅ (mock only: needs the imgproxy service) |
