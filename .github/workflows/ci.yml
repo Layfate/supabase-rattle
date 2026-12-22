@@ -31,6 +31,16 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  windows:
+    # Sockets behave differently on Windows, and the TLS bridge ships for it.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --workspace
+
   coverage:
     # Line coverage of the unit and mock-server tests.
     runs-on: ubuntu-latest

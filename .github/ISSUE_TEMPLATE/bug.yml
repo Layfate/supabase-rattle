@@ -1,0 +1,31 @@
+name: Bug
+description: Something doesn't work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The smallest code that shows it helps most. Leave out keys and tokens.
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: The error, if any
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: supabase-rattle version or commit
+    validations:
+      required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: Supabase
+      options:
+        - Local (supabase start)
+        - Hosted, through tls-bridge
+        - Hosted, through another proxy
+        - Self-hosted

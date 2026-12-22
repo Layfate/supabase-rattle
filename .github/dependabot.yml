@@ -1,0 +1,18 @@
+version: 2
+# The library has no dependencies. These are the workflows' actions, and the
+# crates of tools/tls-bridge, whose TLS updates matter.
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      bridge:
+        patterns: ["*"]

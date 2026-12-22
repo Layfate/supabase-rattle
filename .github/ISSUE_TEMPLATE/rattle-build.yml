@@ -1,0 +1,26 @@
+name: Rattle build result
+description: You built the crate with the real Rattle toolchain, whether or not it worked
+body:
+  - type: dropdown
+    id: step
+    attributes:
+      label: How far did it get?
+      description: The steps are in docs/RATTLE.md.
+      options:
+        - It didn't compile (--output_groups=code)
+        - It compiled, but wasn't proved
+        - It was proved, but tests failed
+        - Everything passed
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: The compiler's output
+      render: text
+  - type: input
+    id: commits
+    attributes:
+      label: Commits of rattle and of supabase-rattle
+    validations:
+      required: true
