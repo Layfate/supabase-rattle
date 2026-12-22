@@ -76,6 +76,8 @@ jobs:
       - uses: supabase/setup-cli@v1
         with:
           version: latest
+          # Looking up the latest version without one runs into rate limits.
+          github-token: ${{ github.token }}
       - name: Start Supabase
         run: supabase start -x studio,logflare,vector,postgres-meta,supavisor
       - name: Export the stack's URL and keys
